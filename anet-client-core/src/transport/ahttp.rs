@@ -253,7 +253,7 @@ impl AhttpPoolBuilder {
 }
 
 struct AhttpPoolState {
-    gen: u64,
+    generation: u64,
     clients: Arc<Vec<Client>>,
     last_rotation: Instant,
     timeouts: VecDeque<Instant>,
@@ -292,7 +292,7 @@ impl AhttpPool {
             size: size.max(1),
             builder,
             state: std::sync::Mutex::new(AhttpPoolState {
-                gen: 0,
+                generation: 0,
                 clients: Arc::new(clients),
                 last_rotation: Instant::now(),
                 timeouts: VecDeque::new(),
@@ -307,13 +307,13 @@ impl AhttpPool {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        (st.gen, st.clients.clone())
+        (st.generation, st.clients.clone())
     }
 
     /// Учитывает таймаут HTTP-попытки, выполненной на поколении `gen`.
     /// Поздние таймауты прошлых поколений игнорируются, чтобы не вызвать повторную ротацию.
     /// `req_id` связывает запись ротации с конкретным запросом в логе.
-    fn note_timeout(&self, gen: u64, req_id: u64) {
+    fn note_timeout(&self, generation: u64, req_id: u64) {
         if !self.enabled {
             return;
         }
@@ -325,7 +325,7 @@ impl AhttpPool {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if st.gen != gen {
+            if st.generation != generation {
                 // Поздний таймаут предыдущего поколения.
                 return;
             }
@@ -367,16 +367,16 @@ impl AhttpPool {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 st.rotation_in_progress = false;
-                if st.gen != gen {
+                if st.generation != generation {
                     // Пока собирали пул, поколение уже сменилось — установку не делаем.
                     return;
                 }
-                let old_gen = st.gen;
-                st.gen = st.gen.wrapping_add(1);
+                let old_gen = st.generation;
+                st.generation = st.generation.wrapping_add(1);
                 st.clients = Arc::new(new_clients);
                 st.last_rotation = Instant::now();
                 st.timeouts.clear();
-                let new_gen = st.gen;
+                let new_gen = st.generation;
                 drop(st);
                 info!(
                     "[AHTTP] Pool rotated: gen {} -> {} reason=timeouts count={} window={:?} build_ms={} trigger_req={}",
@@ -397,7 +397,7 @@ impl AhttpPool {
                 drop(st);
                 warn!(
                     "[AHTTP] Pool rotation failed: gen={} reason=timeouts count={} build_ms={} trigger_req={} error={}",
-                    gen, timeout_count, build_ms, req_id, e
+                    generation, timeout_count, build_ms, req_id, e
                 );
             }
         }
