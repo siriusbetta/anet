@@ -14,6 +14,7 @@ use bytes::{Bytes, BytesMut};
 use log::{debug, info, warn};
 use rand::Rng;
 use reqwest::{Client, Method, StatusCode, Url};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -170,11 +171,244 @@ struct AhttpSessionState {
     tx_sequence: Arc<AtomicU64>,
 }
 
+/// Экспериментальная ротация пула HTTP-клиентов (issue #50, вариант A).
+/// Включается переменной окружения `ANET_AHTTP_POOL_ROTATION=1`; по умолчанию выключена.
+struct AhttpPoolBuilder {
+    cfg: AhttpConfig,
+    profile: BrowserProfile,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
+    target_host: String,
+    resolved_addr: SocketAddr,
+    force_http1: bool,
+    dsn_cdn_mode: bool,
+}
+
+impl AhttpPoolBuilder {
+    fn build_one(&self) -> Result<Client> {
+        let force_http1 = self.force_http1;
+        let mut builder = if force_http1 {
+            self.profile.build_reqwest_builder_http1(self.cookie_jar.clone())?
+        } else {
+            self.profile.build_reqwest_builder(self.cookie_jar.clone())?
+        };
+        builder = builder
+            .resolve(&self.target_host, self.resolved_addr)
+            .pool_max_idle_per_host(self.cfg.pool_max_idle_per_host.max(2))
+            .pool_idle_timeout(Some(Duration::from_secs(
+                self.cfg.pool_idle_timeout_secs,
+            )))
+            .tcp_nodelay(self.cfg.tcp_nodelay)
+            .timeout(Duration::from_secs(self.cfg.timeout_secs.max(1)))
+            .http2_adaptive_window(self.cfg.http2_adaptive_window);
+
+        if !self.cfg.http2_adaptive_window {
+            let stream_win = self.cfg.http2_initial_stream_window_size
+                .unwrap_or(if self.dsn_cdn_mode {
+                    49152
+                } else {
+                    self.profile.h2_initial_stream_window_size
+                });
+            builder = builder.http2_initial_stream_window_size(stream_win);
+
+            let conn_win = self.cfg.http2_initial_connection_window_size
+                .unwrap_or(if self.dsn_cdn_mode {
+                    49152
+                } else {
+                    self.profile.h2_initial_connection_window_size
+                });
+            builder = builder.http2_initial_connection_window_size(conn_win);
+        }
+
+        if let Some(max_frame) = self.cfg.http2_max_frame_size {
+            builder = builder.http2_max_frame_size(max_frame);
+        }
+
+        let max_header = self.cfg.http2_max_header_list_size
+            .unwrap_or(self.profile.h2_max_header_list_size);
+        builder = builder.http2_max_header_list_size(max_header);
+
+        if let Some(ka_interval) = self.cfg.http2_keep_alive_interval_secs {
+            builder = builder.http2_keep_alive_interval(Some(Duration::from_secs(ka_interval)));
+
+            if let Some(ka_timeout) = self.cfg.http2_keep_alive_timeout_secs {
+                builder = builder.http2_keep_alive_timeout(Duration::from_secs(ka_timeout));
+            }
+
+            builder = builder
+                .http2_keep_alive_while_idle(self.cfg.http2_keep_alive_while_idle);
+        }
+
+        builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("Cannot build a HTTP client: {}", e))
+    }
+
+    fn build_pool(&self, size: usize) -> Result<Vec<Client>> {
+        let mut clients = Vec::with_capacity(size);
+        for _ in 0..size {
+            clients.push(self.build_one()?);
+        }
+        Ok(clients)
+    }
+}
+
+struct AhttpPoolState {
+    gen: u64,
+    clients: Arc<Vec<Client>>,
+    last_rotation: Instant,
+    timeouts: VecDeque<Instant>,
+    /// Защита от параллельной сборки нескольких пулов: взводится под мьютексом
+    /// перед освобождением блокировки и снимается после установки или ошибки.
+    rotation_in_progress: bool,
+}
+
+struct AhttpPool {
+    enabled: bool,
+    size: usize,
+    builder: AhttpPoolBuilder,
+    state: std::sync::Mutex<AhttpPoolState>,
+}
+
+impl AhttpPool {
+    const TIMEOUT_WINDOW: Duration = Duration::from_secs(20);
+    const MIN_ROTATION_INTERVAL: Duration = Duration::from_secs(10);
+    const TIMEOUTS_TO_ROTATE: usize = 3;
+
+    fn new(builder: AhttpPoolBuilder, size: usize, clients: Vec<Client>) -> Self {
+        let enabled = std::env::var("ANET_AHTTP_POOL_ROTATION")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+        info!(
+            "[AHTTP] Pool rotation experimental mode: {}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+        Self {
+            enabled,
+            size: size.max(1),
+            builder,
+            state: std::sync::Mutex::new(AhttpPoolState {
+                gen: 0,
+                clients: Arc::new(clients),
+                last_rotation: Instant::now(),
+                timeouts: VecDeque::new(),
+                rotation_in_progress: false,
+            }),
+        }
+    }
+
+    /// Текущее поколение пула: (номер поколения, клиенты).
+    fn snapshot(&self) -> (u64, Arc<Vec<Client>>) {
+        let st = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (st.gen, st.clients.clone())
+    }
+
+    /// Учитывает таймаут HTTP-попытки, выполненной на поколении `gen`.
+    /// Поздние таймауты прошлых поколений игнорируются, чтобы не вызвать повторную ротацию.
+    /// `req_id` связывает запись ротации с конкретным запросом в логе.
+    fn note_timeout(&self, gen: u64, req_id: u64) {
+        if !self.enabled {
+            return;
+        }
+
+        // Момент таймаута фиксируется под мьютексом, чтобы порядок в VecDeque
+        // соответствовал порядку фактических событий.
+        let (should_rotate, timeout_count) = {
+            let mut st = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if st.gen != gen {
+                // Поздний таймаут предыдущего поколения.
+                return;
+            }
+            if st.rotation_in_progress {
+                // Ротация уже собирается: не плодим параллельные сборки.
+                return;
+            }
+            let now = Instant::now();
+            while let Some(front) = st.timeouts.front() {
+                if now.duration_since(*front) > Self::TIMEOUT_WINDOW {
+                    st.timeouts.pop_front();
+                } else {
+                    break;
+                }
+            }
+            st.timeouts.push_back(now);
+            let count = st.timeouts.len();
+            let rotate = count >= Self::TIMEOUTS_TO_ROTATE
+                && now.duration_since(st.last_rotation) >= Self::MIN_ROTATION_INTERVAL;
+            if rotate {
+                st.rotation_in_progress = true;
+            }
+            (rotate, count)
+        };
+        if !should_rotate {
+            return;
+        }
+
+        // Сборка нового пула — вне блокировки: мьютекс не удерживается во время
+        // инициализации клиентов и сетевых операций внутри билдера.
+        let build_started = Instant::now();
+        let build_result = self.builder.build_pool(self.size);
+        let build_ms = build_started.elapsed().as_millis();
+
+        match build_result {
+            Ok(new_clients) => {
+                let mut st = match self.state.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                st.rotation_in_progress = false;
+                if st.gen != gen {
+                    // Пока собирали пул, поколение уже сменилось — установку не делаем.
+                    return;
+                }
+                let old_gen = st.gen;
+                st.gen = st.gen.wrapping_add(1);
+                st.clients = Arc::new(new_clients);
+                st.last_rotation = Instant::now();
+                st.timeouts.clear();
+                let new_gen = st.gen;
+                drop(st);
+                info!(
+                    "[AHTTP] Pool rotated: gen {} -> {} reason=timeouts count={} window={:?} build_ms={} trigger_req={}",
+                    old_gen,
+                    new_gen,
+                    timeout_count,
+                    Self::TIMEOUT_WINDOW,
+                    build_ms,
+                    req_id
+                );
+            }
+            Err(e) => {
+                let mut st = match self.state.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                st.rotation_in_progress = false;
+                drop(st);
+                warn!(
+                    "[AHTTP] Pool rotation failed: gen={} reason=timeouts count={} build_ms={} trigger_req={} error={}",
+                    gen, timeout_count, build_ms, req_id, e
+                );
+            }
+        }
+    }
+}
+
 struct AhttpReauthContext {
     config: CoreConfig,
     server: ServerConfig,
     profile: BrowserProfile,
-    client_pool: Arc<Vec<Client>>,
+    client_pool: Arc<AhttpPool>,
     base_url: String,
     origin: String,
     referer: String,
@@ -366,7 +600,13 @@ async fn try_reconnect_ahttp(
             return false;
         }
 
-        let client = &reauth_ctx.client_pool[attempt % reauth_ctx.client_pool.len()];
+        let (pool_gen, clients) = reauth_ctx.client_pool.snapshot();
+        debug!(
+            "[AHTTP] reconnect attempt {} uses pool gen {}",
+            attempt + 1,
+            pool_gen
+        );
+        let client = &clients[attempt % clients.len()];
         attempt = attempt.wrapping_add(1);
 
         let res = tokio::select! {
@@ -609,72 +849,14 @@ impl ClientTransport for AHttpTransport {
         );
 
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
-        let build_http_client = || -> Result<Client> {
-            let force_http1 = self.config.ahttp.force_http1.unwrap_or(false);
-            let mut builder = if force_http1 {
-                profile.build_reqwest_builder_http1(cookie_jar.clone())?
-            } else {
-                profile.build_reqwest_builder(cookie_jar.clone())?
-            };
-            builder = builder
-                .resolve(&target_host, resolved_addr)
-                .pool_max_idle_per_host(self.config.ahttp.pool_max_idle_per_host.max(2))
-                .pool_idle_timeout(Some(Duration::from_secs(
-                    self.config.ahttp.pool_idle_timeout_secs,
-                )))
-                .tcp_nodelay(self.config.ahttp.tcp_nodelay)
-                .timeout(Duration::from_secs(self.config.ahttp.timeout_secs.max(1)))
-                .http2_adaptive_window(self.config.ahttp.http2_adaptive_window);
-
-            if !self.config.ahttp.http2_adaptive_window {
-                let stream_win = self
-                    .config
-                    .ahttp
-                    .http2_initial_stream_window_size
-                    .unwrap_or(if dsn_cdn_mode {
-                        49152
-                    } else {
-                        profile.h2_initial_stream_window_size
-                    });
-                builder = builder.http2_initial_stream_window_size(stream_win);
-
-                let conn_win = self
-                    .config
-                    .ahttp
-                    .http2_initial_connection_window_size
-                    .unwrap_or(if dsn_cdn_mode {
-                        49152
-                    } else {
-                        profile.h2_initial_connection_window_size
-                    });
-                builder = builder.http2_initial_connection_window_size(conn_win);
-            }
-
-            if let Some(max_frame) = self.config.ahttp.http2_max_frame_size {
-                builder = builder.http2_max_frame_size(max_frame);
-            }
-
-            let max_header = self
-                .config
-                .ahttp
-                .http2_max_header_list_size
-                .unwrap_or(profile.h2_max_header_list_size);
-            builder = builder.http2_max_header_list_size(max_header);
-
-            if let Some(ka_interval) = self.config.ahttp.http2_keep_alive_interval_secs {
-                builder = builder.http2_keep_alive_interval(Some(Duration::from_secs(ka_interval)));
-
-                if let Some(ka_timeout) = self.config.ahttp.http2_keep_alive_timeout_secs {
-                    builder = builder.http2_keep_alive_timeout(Duration::from_secs(ka_timeout));
-                }
-
-                builder = builder
-                    .http2_keep_alive_while_idle(self.config.ahttp.http2_keep_alive_while_idle);
-            }
-
-            builder
-                .build()
-                .map_err(|e| anyhow::anyhow!("Cannot build a HTTP client: {}", e))
+        let pool_builder = AhttpPoolBuilder {
+            cfg: self.config.ahttp.clone(),
+            profile: profile.clone(),
+            cookie_jar: cookie_jar.clone(),
+            target_host: target_host.clone(),
+            resolved_addr,
+            force_http1: self.config.ahttp.force_http1.unwrap_or(false),
+            dsn_cdn_mode,
         };
 
         let configured_pool = dsn_pool_override
@@ -686,12 +868,9 @@ impl ClientTransport for AHttpTransport {
         } else {
             configured_pool.clamp(1, max_concurrency)
         };
-        let mut client_pool_vec = Vec::with_capacity(pool_size);
-        for _ in 0..pool_size {
-            client_pool_vec.push(build_http_client()?);
-        }
+        let client_pool_vec = pool_builder.build_pool(pool_size)?;
         let primary_http_client = client_pool_vec[0].clone();
-        let client_pool = Arc::new(client_pool_vec);
+        let client_pool = Arc::new(AhttpPool::new(pool_builder, pool_size, client_pool_vec));
 
         let origin = format!("{}://{}", scheme, target_host);
         let referer = format!("{}/", base_url);
@@ -1006,7 +1185,8 @@ impl ClientTransport for AHttpTransport {
                     }
                 };
 
-                let worker_client = client_pool[rr_counter % pool_size].clone();
+                let worker_index = rr_counter % pool_size;
+                let pool_clone = client_pool.clone();
                 rr_counter = rr_counter.wrapping_add(1);
                 let uplink_method_clone = uplink_method.clone();
                 let traffic_base_url_clone = traffic_base_url.clone();
@@ -1081,7 +1261,14 @@ impl ClientTransport for AHttpTransport {
                                 )
                             };
 
-                            let mut req = worker_client
+                            let (pool_gen, clients) = pool_clone.snapshot();
+                            let client = &clients[worker_index % clients.len()];
+                            let mut trace = TrafficTrace::new(attempt + 1, payload.len());
+                            debug!(
+                                "[AHTTP] req={} attempt {}/{} uses pool gen {}",
+                                trace.id, attempt + 1, max_attempts, pool_gen
+                            );
+                            let mut req = client
                                 .request(uplink_method_clone.clone(), &req_url)
                                 .header("Accept", "*/*");
                             if cfg_clone.send_session_in_header
@@ -1103,7 +1290,6 @@ impl ClientTransport for AHttpTransport {
                                 req.body(reqwest::Body::from(payload.clone()))
                             };
 
-                            let mut trace = TrafficTrace::new(attempt + 1, payload.len());
                             let res = req.send().await;
                             if let Ok(ref resp) = res {
                                 trace.stage = "headers_received";
@@ -1191,6 +1377,13 @@ impl ClientTransport for AHttpTransport {
                                                 "[AHTTP DIAG] req={} stage=body_error last_stage={} elapsed_ms={} timeout={} decode={}",
                                                 trace.id, trace.stage, trace.started.elapsed().as_millis(), e.is_timeout(), e.is_decode()
                                             );
+                                            if e.is_timeout() {
+                                                debug!(
+                                                    "[AHTTP] req={} body error timeout on pool gen {} (attempt {}/{})",
+                                                    trace.id, pool_gen, attempt + 1, max_attempts
+                                                );
+                                                pool_clone.note_timeout(pool_gen, trace.id);
+                                            }
                                             debug!(
                                                 "[AHTTP Client] Response body read error (attempt {}/{}): {}",
                                                 attempt + 1,
@@ -1203,6 +1396,11 @@ impl ClientTransport for AHttpTransport {
                                                 "[AHTTP DIAG] req={} stage=body_timeout last_stage={} elapsed_ms={}",
                                                 trace.id, trace.stage, trace.started.elapsed().as_millis()
                                             );
+                                            debug!(
+                                                "[AHTTP] req={} body read timeout on pool gen {} (attempt {}/{})",
+                                                trace.id, pool_gen, attempt + 1, max_attempts
+                                            );
+                                            pool_clone.note_timeout(pool_gen, trace.id);
                                             debug!(
                                                 "[AHTTP Client] Response body read timed out (attempt {}/{})",
                                                 attempt + 1,
@@ -1243,6 +1441,13 @@ impl ClientTransport for AHttpTransport {
                                         "[AHTTP DIAG] req={} stage=request_error elapsed_ms={} timeout={} connect={}",
                                         trace.id, trace.started.elapsed().as_millis(), e.is_timeout(), e.is_connect()
                                     );
+                                    if e.is_timeout() {
+                                        debug!(
+                                            "[AHTTP] req={} timeout on pool gen {} (attempt {}/{})",
+                                            trace.id, pool_gen, attempt + 1, max_attempts
+                                        );
+                                        pool_clone.note_timeout(pool_gen, trace.id);
+                                    }
                                     debug!(
                                         "[AHTTP Client] Request failed (attempt {}/{}): {}",
                                         attempt + 1,
