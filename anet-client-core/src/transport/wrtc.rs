@@ -8,10 +8,9 @@ use anet_common::consts::{
     VIDEO_WARMUP_PAYLOAD, VP8_ASTP_PREFIX_LEN, WRTC_CLIENT_CONSTRAINTS_REASSERT_COUNT,
     WRTC_CLIENT_CONSTRAINTS_REASSERT_INTERVAL_SECS, WRTC_DEFAULT_FALLBACK_JVB_IP,
     WRTC_DEFAULT_FALLBACK_JVB_PORT, WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-    WRTC_DISCOVER_BROADCAST_INTERVAL_SECS, WRTC_DUPLEX_BUFFER_SIZE, WRTC_ICE_GATHER_POLL_ATTEMPTS,
-    WRTC_MIN_ASTP_VIDEO_FRAME_LEN, WRTC_MIN_IP_PACKET_LEN, WRTC_P2P_ICE_GATHER_POLL_INTERVAL_MS,
-    WRTC_PACING_HORIZON_NS, WRTC_UPLINK_PACING_NS_PER_BYTE, WRTC_VIDEO_CHANNEL_CAPACITY,
-    WRTC_WATCHDOG_TICK_SECS,
+    WRTC_DISCOVER_BROADCAST_INTERVAL_SECS, WRTC_DUPLEX_BUFFER_SIZE,
+    WRTC_MIN_ASTP_VIDEO_FRAME_LEN, WRTC_MIN_IP_PACKET_LEN, WRTC_P2P_ICE_GATHER_POLL_ATTEMPTS,
+    WRTC_P2P_ICE_GATHER_POLL_INTERVAL_MS, WRTC_VIDEO_CHANNEL_CAPACITY, WRTC_WATCHDOG_TICK_SECS,
 };
 use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
@@ -30,7 +29,7 @@ use anet_common::wrtc::{
     jingle::{
         filter_p2p_sdp_relay_only, is_valid_jvb_candidate_ip, parse_jingle_session, JingleAction,
     },
-    peer::{create_p2p_channel, P2pSession, WrtcPeer},
+    peer::{cache_resolved_ice_host, create_p2p_channel, P2pSession, WrtcPeer},
     providers::{ProviderKind, WrtcProviderRegistry},
     stealth::generate_random_guest_name,
     xmpp::XmppSession,
@@ -44,13 +43,14 @@ use http::Uri;
 use log::{info, trace, warn};
 use rand::random;
 use rtc::peer_connection::sdp::RTCSessionDescription;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{duplex, split, AsyncWriteExt};
 use tokio::net::lookup_host;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::{yield_now, AbortHandle};
 use tokio::time::{
     interval, sleep, sleep_until, timeout, Instant as TokioInstant, MissedTickBehavior,
@@ -118,6 +118,9 @@ impl ClientTransport for WrtcTransport {
         let mut wrtc_cfg = self.config.wrtc.clone();
         if let Some(use_turn) = self.server.wrtc_use_turn {
             wrtc_cfg.jvb_use_turn = use_turn;
+        }
+        if let Some(turns_prio) = self.server.wrtc_turns_priority {
+            wrtc_cfg.turns_proxy_priority = turns_prio;
         }
 
         let provider_kind = WrtcProviderRegistry::detect(&domain);
@@ -260,16 +263,22 @@ impl ClientTransport for WrtcTransport {
             if let Ok(uri) = ws_url.parse::<Uri>() {
                 if let Some(host) = uri.host() {
                     let port = uri.port_u16().unwrap_or(443);
+                    let mut ws_ips = Vec::new();
                     if let Ok(ip) = host.parse::<IpAddr>() {
                         if ip.is_ipv4() && !ip.is_loopback() {
                             bypass_ips.push(ip);
+                            ws_ips.push(ip);
                         }
                     } else if let Ok(resolved) = lookup_host((host, port)).await {
                         for addr in resolved {
                             if addr.ip().is_ipv4() && !addr.ip().is_loopback() {
                                 bypass_ips.push(addr.ip());
+                                ws_ips.push(addr.ip());
                             }
                         }
+                    }
+                    if !ws_ips.is_empty() {
+                        cache_resolved_ice_host(host, &ws_ips);
                     }
                 }
             }
@@ -308,6 +317,10 @@ impl ClientTransport for WrtcTransport {
                         host_ips.push(addr.ip());
                     }
                 }
+            }
+            if !host_ips.is_empty() {
+                cache_resolved_ice_host(&ice.host, &host_ips);
+                xmpp.cache_resolved_ice_ips(&ice.host, &host_ips);
             }
             let proto_tag = ice
                 .urls
@@ -459,7 +472,12 @@ impl ClientTransport for WrtcTransport {
                                         peer.set_expected_peer_video_ssrc(v_ssrc);
                                         info!("[WRTC Client] Jicofo announced server video SSRC during discovery: {v_ssrc}");
                                     }
-                                    peer.add_remote_ssrcs(&j_sess.sources, &filtered_video_ssrcs).await;
+                                    peer.add_remote_ssrcs_with_rtx(
+                                        &j_sess.sources,
+                                        &filtered_video_ssrcs,
+                                        &j_sess.rtx_pairs,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -600,12 +618,14 @@ impl ClientTransport for WrtcTransport {
         let nonce_prefix: [u8; 4] = auth_response.nonce_prefix.as_slice().try_into()?;
         let sequence = Arc::new(AtomicU64::new(0));
 
+        let first_client_rx = Arc::new(AtomicBool::new(true));
         let p2p_session_opt: Arc<Mutex<Option<Arc<P2pSession>>>> = Arc::new(Mutex::new(None));
         let p2p_negotiating = Arc::new(AtomicBool::new(false));
         let p2p_xmpp_rot = p2p_session_opt.clone();
         let xmpp_arc = Arc::new(Mutex::new(xmpp));
         let xmpp_bg = Arc::clone(&xmpp_arc);
         let peer_xmpp = Arc::clone(&shared_peer);
+        let first_rx_xmpp = Arc::clone(&first_client_rx);
         let target_srv_xmpp = target_server_id.clone();
         let fb_ip_owned = fallback_ip.to_string();
         let xmpp_jingle_task = tokio::spawn(async move {
@@ -664,10 +684,16 @@ impl ClientTransport for WrtcTransport {
                                                 peer_xmpp.set_expected_peer_video_ssrc(v_ssrc);
                                             }
                                             peer_xmpp
-                                                .add_remote_ssrcs(&jingle.sources, &filtered_video_ssrcs)
+                                                .add_remote_ssrcs_with_rtx(
+                                                    &jingle.sources,
+                                                    &filtered_video_ssrcs,
+                                                    &jingle.rtx_pairs,
+                                                )
                                                 .await;
                                             if matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto) {
-                                                if !filtered_video_ssrcs.is_empty() {
+                                                let needs_constraints = first_rx_xmpp.load(Ordering::Relaxed)
+                                                    || peer_xmpp.video_rx_age_ms().map_or(true, |a| a >= 5_000);
+                                                if !filtered_video_ssrcs.is_empty() && needs_constraints {
                                                     let constraints = ReceiverVideoConstraints::for_endpoint(
                                                         &target_srv_xmpp,
                                                         WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
@@ -709,12 +735,16 @@ impl ClientTransport for WrtcTransport {
                                 } => {
                                     info!("[WRTC Client] Jicofo acknowledged Jingle IQ {ack_id}");
                                     if matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto) {
-                                        let constraints = ReceiverVideoConstraints::for_endpoint(
-                                            &target_srv_xmpp,
-                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                        );
-                                        let _ = peer_xmpp.send_video_constraints(&constraints).await;
-                                        peer_xmpp.force_next_keyframe();
+                                        let needs_constraints = first_rx_xmpp.load(Ordering::Relaxed)
+                                            || peer_xmpp.video_rx_age_ms().map_or(true, |a| a >= 5_000);
+                                        if needs_constraints {
+                                            let constraints = ReceiverVideoConstraints::for_endpoint(
+                                                &target_srv_xmpp,
+                                                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                            );
+                                            let _ = peer_xmpp.send_video_constraints(&constraints).await;
+                                            peer_xmpp.force_next_keyframe();
+                                        }
                                     } else {
                                         let mute_constraints = ReceiverVideoConstraints::new_all(0);
                                         let _ = peer_xmpp.send_video_constraints(&mute_constraints).await;
@@ -811,6 +841,51 @@ impl ClientTransport for WrtcTransport {
                                 prev.close().await;
                             }
 
+                            let offer_sent_notify = Arc::new(Notify::new());
+                            let offer_aborted = Arc::new(AtomicBool::new(false));
+                            let sent_cands: Arc<StdMutex<HashSet<String>>> =
+                                Arc::new(StdMutex::new(HashSet::new()));
+                            if let Some(mut cand_rx) = p2p_arc.take_candidate_rx() {
+                                let notify_c = offer_sent_notify.clone();
+                                let aborted_c = offer_aborted.clone();
+                                let sent_cands_c = sent_cands.clone();
+                                let peer_sig_c = peer_sig.clone();
+                                let target_srv_c = target_srv.clone();
+                                let cand_task = tokio::spawn(async move {
+                                    if timeout(Duration::from_secs(10), notify_c.notified())
+                                        .await
+                                        .is_err()
+                                        || aborted_c.load(Ordering::SeqCst)
+                                    {
+                                        return;
+                                    }
+                                    while let Some(cand) = cand_rx.recv().await {
+                                        let norm = cand
+                                            .trim()
+                                            .strip_prefix("a=")
+                                            .unwrap_or(cand.trim())
+                                            .to_string();
+                                        let already_sent = sent_cands_c
+                                            .lock()
+                                            .map(|mut s| !s.insert(norm.clone()))
+                                            .unwrap_or(false);
+                                        if already_sent {
+                                            continue;
+                                        }
+                                        let msg = ColibriMessage::p2p_candidate(
+                                            target_srv_c.clone(),
+                                            norm,
+                                        );
+                                        if peer_sig_c.send(msg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                if let Ok(mut tasks) = p2p_arc.bg_tasks.lock() {
+                                    tasks.push(cand_task.abort_handle());
+                                }
+                            }
+
                             match p2p_arc.pc.create_offer(None).await {
                                 Ok(offer) => {
                                     if let Err(e) =
@@ -820,11 +895,14 @@ impl ClientTransport for WrtcTransport {
                                         emit_warn(format!(
                                             "[P2P Direct] set_local_description error: {e}"
                                         ));
+                                        offer_aborted.store(true, Ordering::SeqCst);
+                                        offer_sent_notify.notify_waiters();
+                                        p2p_arc.close().await;
                                         p2p_neg_flag.store(false, Ordering::SeqCst);
                                         return;
                                     }
                                     let mut final_sdp = offer.sdp.clone();
-                                    for _ in 0..WRTC_ICE_GATHER_POLL_ATTEMPTS {
+                                    for _ in 0..WRTC_P2P_ICE_GATHER_POLL_ATTEMPTS {
                                         if let Some(desc) = p2p_arc.pc.local_description().await {
                                             if desc.sdp.contains("a=candidate:") {
                                                 final_sdp = desc.sdp;
@@ -844,6 +922,18 @@ impl ClientTransport for WrtcTransport {
                                         }
                                     }
                                     let relay_only_sdp = filter_p2p_sdp_relay_only(&final_sdp);
+                                    if let Ok(mut set) = sent_cands.lock() {
+                                        for line in relay_only_sdp.lines() {
+                                            let trimmed = line.trim();
+                                            if trimmed.starts_with("a=candidate:") {
+                                                let norm = trimmed
+                                                    .strip_prefix("a=")
+                                                    .unwrap_or(trimmed)
+                                                    .to_string();
+                                                set.insert(norm);
+                                            }
+                                        }
+                                    }
 
                                     let offer_msg = ColibriMessage::p2p_offer(
                                         target_srv.clone(),
@@ -853,7 +943,10 @@ impl ClientTransport for WrtcTransport {
                                     if let Err(e) = peer_sig.send(offer_msg).await {
                                         warn!("[P2P Direct] Failed to send ice-offer: {e}");
                                         emit_warn(format!("[P2P Direct] Send failed: {e}"));
+                                        offer_aborted.store(true, Ordering::SeqCst);
+                                        offer_sent_notify.notify_waiters();
                                     } else {
+                                        offer_sent_notify.notify_waiters();
                                         info!("[P2P Direct] Sent Relay-Only ice-offer to server {target_srv}");
                                         status(format!(
                                             "[P2P Direct] Sent Relay-Only ice-offer to server {target_srv}"
@@ -863,6 +956,9 @@ impl ClientTransport for WrtcTransport {
                                 Err(e) => {
                                     warn!("[P2P Direct] create_offer error: {e}");
                                     emit_warn(format!("[P2P Direct] Create offer error: {e}"));
+                                    offer_aborted.store(true, Ordering::SeqCst);
+                                    offer_sent_notify.notify_waiters();
+                                    p2p_arc.close().await;
                                 }
                             }
                         }
@@ -915,7 +1011,6 @@ impl ClientTransport for WrtcTransport {
         let sequence_tx = sequence.clone();
         let padding_step = self.config.stealth.padding_step;
         let p2p_uplink = p2p_session_opt.clone();
-        let first_client_rx = Arc::new(AtomicBool::new(true));
         let first_client_rx_tx = first_client_rx.clone();
         let last_video_rx_secs = Arc::new(AtomicU64::new(0));
         let last_video_rx_tx = last_video_rx_secs.clone();
@@ -936,16 +1031,18 @@ impl ClientTransport for WrtcTransport {
         let last_pong_video = last_pong.clone();
         let mut batcher = PacketBatcher::new(ws_batcher_max_bytes, ws_batcher_max_delay_ms);
 
+        let uplink_pacing_ns_per_byte = self.config.wrtc.uplink_pacing_ns_per_byte;
+        let pacing_horizon = Duration::from_nanos(self.config.wrtc.pacing_horizon_ns);
+
         let uplink_task = tokio::spawn(async move {
             let mut frame_reader = FrameReader::new();
             let mut pending_packet: Option<Bytes> = None;
             let mut video_batch_buf = BytesMut::with_capacity(max_video_batch_bytes + 64);
             let mut cached_p2p: Option<Arc<P2pSession>> = None;
             let mut dl_video_stalled = false;
-            let mut last_stall_report_at: Option<TokioInstant> = None;
             let uplink_started_at = TokioInstant::now();
+            let mut last_stall_check_at = TokioInstant::now();
             let mut pacing_next_at = TokioInstant::now();
-            let pacing_horizon = Duration::from_nanos(WRTC_PACING_HORIZON_NS);
 
             if wrtc_mode == WrtcMode::MediaVideo || wrtc_mode == WrtcMode::Auto {
                 peer_tx.force_next_keyframe();
@@ -990,6 +1087,9 @@ impl ClientTransport for WrtcTransport {
                             .as_ref()
                             .map(|p| p.is_ready())
                             .unwrap_or(false);
+                        if wrtc_mode == WrtcMode::P2pDirect {
+                            peer_tx.set_p2p_alive(p2p_active);
+                        }
                         let has_text_fallback = peer_tx.has_ws.load(Ordering::Relaxed)
                             || peer_tx.dc_is_open.load(Ordering::Relaxed);
                         if !p2p_active
@@ -997,40 +1097,46 @@ impl ClientTransport for WrtcTransport {
                             && peer_tx.is_connected.load(Ordering::Relaxed)
                             && has_text_fallback
                         {
-                            let rx_age_ms = peer_tx.video_rx_age_ms();
-                            let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
-                            let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(4) {
-                                rx_age_ms.unwrap_or(u64::MAX) >= 3_000
-                            } else {
-                                false
-                            };
-                            if next_stalled != dl_video_stalled {
-                                dl_video_stalled = next_stalled;
-                                last_stall_report_at = Some(TokioInstant::now());
-                                if dl_video_stalled {
-                                    warn!("[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall & switching uplink to Colibri-WS/DC");
+                            if last_stall_check_at.elapsed() >= Duration::from_millis(500) {
+                                last_stall_check_at = TokioInstant::now();
+                                let rx_age_ms = peer_tx.video_rx_age_ms();
+                                let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
+                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6) {
+                                    let age = rx_age_ms.unwrap_or(u64::MAX);
+                                    if dl_video_stalled {
+                                        age >= 3_000
+                                    } else {
+                                        age >= 10_000
+                                    }
                                 } else {
-                                    info!("[WRTC Client] Downlink VP8 video recovered; clearing stall state");
+                                    false
+                                };
+                                if next_stalled != dl_video_stalled {
+                                    dl_video_stalled = next_stalled;
+                                    if dl_video_stalled {
+                                        warn!("[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC");
+                                    } else {
+                                        info!("[WRTC Client] Downlink VP8 video recovered; clearing stall state");
+                                        peer_tx.force_next_keyframe();
+                                    }
+                                    let _ = peer_tx
+                                        .send(ColibriMessage::video_rx_stall(
+                                            target_srv_tx.clone(),
+                                            dl_video_stalled,
+                                        ))
+                                        .await;
                                 }
-                                let _ = peer_tx
-                                    .send(ColibriMessage::video_rx_stall(
-                                        target_srv_tx.clone(),
-                                        dl_video_stalled,
-                                    ))
-                                    .await;
                             }
                         } else if dl_video_stalled {
                             dl_video_stalled = false;
-                            last_stall_report_at = None;
                         }
                         let can_video_mode = !p2p_active
-                            && !dl_video_stalled
                             && (wrtc_mode == WrtcMode::MediaVideo || wrtc_mode == WrtcMode::Auto);
                         let last_v_rx = last_video_rx_tx.load(Ordering::Relaxed);
                         let video_warmed_up = !first_client_rx_tx.load(Ordering::Relaxed)
                             && peer_tx.is_connected.load(Ordering::Relaxed)
                             && (last_v_rx > 0
-                                && current_timestamp_secs().saturating_sub(last_v_rx) <= 5);
+                                && current_timestamp_secs().saturating_sub(last_v_rx) <= 10);
 
                         for _burst_idx in 0..uplink_burst_max_packets {
                             if packet.len() >= WRTC_MIN_IP_PACKET_LEN {
@@ -1093,20 +1199,22 @@ impl ClientTransport for WrtcTransport {
                                         VP8_ASTP_PREFIX_LEN,
                                     ) {
                                         Ok(enc_buf) => {
-                                            let frame_wire_bytes = enc_buf.len() as u64;
-                                            let pace_now = TokioInstant::now();
-                                            let pace_start = pacing_next_at.max(pace_now);
-                                            let pace_sched = pace_start
-                                                + Duration::from_nanos(
-                                                    frame_wire_bytes
-                                                        .saturating_mul(WRTC_UPLINK_PACING_NS_PER_BYTE),
-                                                );
-                                            if pace_sched.saturating_duration_since(pace_now)
-                                                > pacing_horizon
-                                            {
-                                                sleep_until(pace_sched).await;
+                                            if uplink_pacing_ns_per_byte > 0 {
+                                                let frame_wire_bytes = enc_buf.len() as u64;
+                                                let pace_now = TokioInstant::now();
+                                                let pace_start = pacing_next_at.max(pace_now);
+                                                let pace_sched = pace_start
+                                                    + Duration::from_nanos(
+                                                        frame_wire_bytes
+                                                            .saturating_mul(uplink_pacing_ns_per_byte),
+                                                    );
+                                                if pace_sched.saturating_duration_since(pace_now)
+                                                    > pacing_horizon
+                                                {
+                                                    sleep_until(pace_sched).await;
+                                                }
+                                                pacing_next_at = pace_sched;
                                             }
-                                            pacing_next_at = pace_sched;
 
                                             match peer_tx
                                                 .send_video_frame_preallocated(my_client_tag, enc_buf)
@@ -1235,6 +1343,13 @@ impl ClientTransport for WrtcTransport {
                         }
                     }
                     _ = watchdog_interval.tick() => {
+                        if wrtc_mode == WrtcMode::P2pDirect {
+                            let p2p_is_ready = {
+                                let guard = p2p_uplink.lock().await;
+                                guard.as_ref().map(|p| p.is_ready()).unwrap_or(false)
+                            };
+                            peer_tx.set_p2p_alive(p2p_is_ready);
+                        }
                         if let Some(reason) = peer_tx.check_dead_reason() {
                             warn!("[WRTC Client] Watchdog detected dead WebRTC session ({reason}). Reconnecting...");
                             emit_warn(format!("[WRTC Client] Watchdog detected dead session ({reason}). Reconnecting..."));
@@ -1260,35 +1375,30 @@ impl ClientTransport for WrtcTransport {
                                 || peer_tx.dc_is_open.load(Ordering::Relaxed);
                             let rx_age_ms = peer_tx.video_rx_age_ms();
                             if has_text_fallback {
+                                last_stall_check_at = TokioInstant::now();
                                 let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
-                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(4) {
-                                    rx_age_ms.unwrap_or(u64::MAX) >= 3_000
+                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6) {
+                                    let age = rx_age_ms.unwrap_or(u64::MAX);
+                                    if dl_video_stalled {
+                                        age >= 3_000
+                                    } else {
+                                        age >= 10_000
+                                    }
                                 } else {
                                     false
                                 };
                                 if next_stalled != dl_video_stalled {
                                     dl_video_stalled = next_stalled;
-                                    last_stall_report_at = Some(TokioInstant::now());
                                     if dl_video_stalled {
-                                        warn!("[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall & switching uplink to Colibri-WS/DC");
+                                        warn!("[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC");
                                     } else {
                                         info!("[WRTC Client] Downlink VP8 video recovered; clearing stall state");
+                                        peer_tx.force_next_keyframe();
                                     }
                                     let _ = peer_tx
                                         .send(ColibriMessage::video_rx_stall(
                                             target_srv_tx.clone(),
                                             dl_video_stalled,
-                                        ))
-                                        .await;
-                                } else if dl_video_stalled
-                                    && last_stall_report_at
-                                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(4))
-                                {
-                                    last_stall_report_at = Some(TokioInstant::now());
-                                    let _ = peer_tx
-                                        .send(ColibriMessage::video_rx_stall(
-                                            target_srv_tx.clone(),
-                                            true,
                                         ))
                                         .await;
                                 }
@@ -1338,13 +1448,22 @@ impl ClientTransport for WrtcTransport {
                                 if let Some(p2p) = p2p_opt {
                                     let relay_sdp = filter_p2p_sdp_relay_only(&sdp);
                                     if let Ok(answer_desc) = RTCSessionDescription::answer(relay_sdp) {
-                                        if let Err(e) = p2p.pc.set_remote_description(answer_desc).await {
+                                        if let Err(e) = p2p.set_remote_description_and_flush(answer_desc).await {
                                             warn!("[P2P Direct] set_remote_description error: {e}");
                                         } else {
                                             info!("[P2P Direct] Applied remote answer successfully. Awaiting DataChannel open...");
                                             status("[P2P Direct] Applied remote answer successfully. Awaiting DataChannel open...");
                                         }
                                     }
+                                }
+                            }
+                            WrtcMessage::P2pCandidate { candidate } => {
+                                let p2p_opt = {
+                                    let guard = p2p_sig.lock().await;
+                                    guard.clone()
+                                };
+                                if let Some(p2p) = p2p_opt {
+                                    p2p.add_remote_candidate(candidate).await;
                                 }
                             }
                             WrtcMessage::Astp { data } => {
@@ -1446,56 +1565,59 @@ impl ClientTransport for WrtcTransport {
                 };
 
                 if let Some(p2p) = p2p_opt {
-                    if p2p.is_open.load(Ordering::SeqCst) {
-                        while let Some(first_bytes) = p2p.recv_packet().await {
-                            let mut current_raw = Some(first_bytes);
-                            let mut drained = 0usize;
-                            while let Some(raw_bytes) = current_raw.take() {
-                                match unwrap_packet_bytes(&cipher_p2p, raw_bytes) {
-                                    Ok(decrypted) => {
-                                        last_pong_p2p.store(current_timestamp_secs(), Ordering::Relaxed);
-                                        if decrypted.first() == Some(&VIDEO_BATCH_MARKER) {
-                                            let packets = unpack_batch(&decrypted[1..]);
-                                            for pkt in packets {
-                                                if pkt.len() >= WRTC_MIN_IP_PACKET_LEN {
-                                                    let clamped = clamp_tcp_mss_bytes(
-                                                        pkt,
-                                                        tcp_clamp_mtu,
-                                                    );
-                                                    if tun_inject_p2p.send(clamped).await.is_err() {
-                                                        return;
-                                                    }
+                    while let Some(first_bytes) = p2p.recv_packet().await {
+                        let mut current_raw = Some(first_bytes);
+                        let mut drained = 0usize;
+                        while let Some(raw_bytes) = current_raw.take() {
+                            match unwrap_packet_bytes(&cipher_p2p, raw_bytes) {
+                                Ok(decrypted) => {
+                                    last_pong_p2p.store(current_timestamp_secs(), Ordering::Relaxed);
+                                    if decrypted.first() == Some(&VIDEO_BATCH_MARKER) {
+                                        let packets = unpack_batch(&decrypted[1..]);
+                                        for pkt in packets {
+                                            if pkt.len() >= WRTC_MIN_IP_PACKET_LEN {
+                                                let clamped = clamp_tcp_mss_bytes(
+                                                    pkt,
+                                                    tcp_clamp_mtu,
+                                                );
+                                                if tun_inject_p2p.send(clamped).await.is_err() {
+                                                    return;
                                                 }
                                             }
-                                        } else if decrypted.len() >= WRTC_MIN_IP_PACKET_LEN {
-                                            trace!("[P2P Direct IN] Decrypted packet ({} bytes)", decrypted.len());
-                                            let clamped = clamp_tcp_mss_bytes(
-                                                decrypted,
-                                                tcp_clamp_mtu,
-                                            );
-                                            if tun_inject_p2p.send(clamped).await.is_err() {
-                                                return;
-                                            }
+                                        }
+                                    } else if decrypted.len() >= WRTC_MIN_IP_PACKET_LEN {
+                                        trace!("[P2P Direct IN] Decrypted packet ({} bytes)", decrypted.len());
+                                        let clamped = clamp_tcp_mss_bytes(
+                                            decrypted,
+                                            tcp_clamp_mtu,
+                                        );
+                                        if tun_inject_p2p.send(clamped).await.is_err() {
+                                            return;
                                         }
                                     }
-                                    Err(e) => {
-                                        trace!("[P2P Direct] Decrypt packet error: {e}");
-                                    }
                                 }
-                                drained += 1;
-                                if drained >= 256 {
-                                    yield_now().await;
-                                    break;
+                                Err(e) => {
+                                    trace!("[P2P Direct] Decrypt packet error: {e}");
                                 }
-                                current_raw = p2p.try_recv_packet();
                             }
+                            drained += 1;
+                            if drained >= 256 {
+                                yield_now().await;
+                                break;
+                            }
+                            current_raw = p2p.try_recv_packet();
                         }
                     }
+                    if tun_inject_p2p.is_closed() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                } else {
+                    if tun_inject_p2p.is_closed() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(50)).await;
                 }
-                if tun_inject_p2p.is_closed() {
-                    break;
-                }
-                sleep(Duration::from_millis(100)).await;
             }
         });
 
@@ -1515,10 +1637,15 @@ impl ClientTransport for WrtcTransport {
                 // RTP Video Uplink (Client -> Server) серией ключевых кадров VIDEO_WARMUP_PAYLOAD,
                 // не дожидаясь 2-секундного тика watchdog.
                 for _ in 0..50 {
-                    if peer_reassert.is_connected.load(Ordering::Relaxed) {
+                    if !first_rx_clone.load(Ordering::Relaxed)
+                        || peer_reassert.is_connected.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     sleep(Duration::from_millis(100)).await;
+                }
+                if !first_rx_clone.load(Ordering::Relaxed) {
+                    return;
                 }
                 if peer_reassert.is_connected.load(Ordering::Relaxed) {
                     peer_reassert.force_next_keyframe();
@@ -1560,6 +1687,9 @@ impl ClientTransport for WrtcTransport {
                         }
                     }
                     if (tick + 1) % ticks_per_reassert == 0 {
+                        if !first_rx_clone.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let constraints = ReceiverVideoConstraints::for_endpoint(
                             &srv_ep_reassert,
                             WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
@@ -1585,6 +1715,7 @@ impl ClientTransport for WrtcTransport {
                             let raw_len = raw_astp.len();
                             match unwrap_packet_bytes(&cipher_video, raw_astp) {
                                 Ok(decrypted) => {
+                                    peer_video_rx.mark_video_rx_verified();
                                     let now_secs = current_timestamp_secs();
                                     last_pong_video.store(now_secs, Ordering::Relaxed);
 

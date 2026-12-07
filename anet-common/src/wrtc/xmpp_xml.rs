@@ -1,6 +1,8 @@
 use crate::wrtc::colibri::ColibriMessage;
 use crate::wrtc::jingle::{
-    JingleAction, JingleCandidate, JingleSession, JingleTransportInfo, is_valid_jvb_candidate_ip,
+    JingleAcceptNegotiation, JingleAction, JingleCandidate, JingleFeedbackPolicy,
+    JinglePayloadType, JingleSession, JingleTransportInfo, RTP_HDREXT_TWCC_URI,
+    is_valid_jvb_candidate_ip,
 };
 use crate::wrtc::stealth::generate_random_uuid_v4;
 use roxmltree::{Document, Node};
@@ -30,6 +32,7 @@ pub struct XmppIceServer {
     pub port: u16,
     pub is_turn: bool,
     pub is_tcp_or_tls: bool,
+    pub resolved_ips: Vec<std::net::IpAddr>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +360,10 @@ fn parse_single_element(
                         _ => continue,
                     };
 
+                    let resolved_ips = host
+                        .parse::<std::net::IpAddr>()
+                        .map(|ip| vec![ip])
+                        .unwrap_or_default();
                     ice_servers.push(XmppIceServer {
                         urls: vec![url],
                         username,
@@ -365,6 +372,7 @@ fn parse_single_element(
                         port,
                         is_turn,
                         is_tcp_or_tls,
+                        resolved_ips,
                     });
                 }
                 if !ice_servers.is_empty() {
@@ -464,8 +472,17 @@ pub fn parse_jingle_node(
     let mut video_sources = Vec::new();
     let mut video_source_owners = Vec::new();
     let mut video_payload_type: u8 = 100;
+    let mut audio_payload_types: Vec<JinglePayloadType> = Vec::new();
+    let mut video_payload_types: Vec<JinglePayloadType> = Vec::new();
+    let mut rtx_pairs: Vec<(u32, u32)> = Vec::new();
+    let mut secondary_repair_ssrcs: Vec<u32> = Vec::new();
     let mut has_data_channel = false;
     let mut has_video = false;
+    let mut vp8_pt_found = false;
+    let mut audio_twcc_ext_id: Option<u8> = None;
+    let mut video_twcc_ext_id: Option<u8> = None;
+    let mut audio_has_transport_cc = false;
+    let mut video_has_transport_cc = false;
 
     for content in jingle_node.children().filter(|n| n.has_tag_name("content")) {
         let content_name = content.attribute("name").unwrap_or_default();
@@ -482,22 +499,154 @@ pub fn parse_jingle_node(
             if desc.tag_name().namespace() == Some("urn:xmpp:jingle:apps:sctp:1") {
                 has_data_channel = true;
             }
-            if is_video || desc.attribute("media") == Some("video") {
+            let desc_media = desc.attribute("media").unwrap_or_default();
+            let content_is_video = is_video || desc_media == "video";
+            let content_is_audio = content_name == "audio" || desc_media == "audio";
+            if content_is_video {
                 has_video = true;
-                let mut vp8_pt_found = false;
+            }
+
+            if content_is_video || content_is_audio {
                 for pt in desc.children().filter(|n| n.has_tag_name("payload-type")) {
-                    if pt
-                        .attribute("name")
-                        .map(|s| s.eq_ignore_ascii_case("vp8"))
-                        .unwrap_or(false)
-                    {
-                        if let Some(id_str) = pt.attribute("id") {
-                            if let Ok(id) = id_str.parse::<u8>() {
-                                if !vp8_pt_found {
-                                    video_payload_type = id;
-                                    vp8_pt_found = true;
-                                }
+                    let Some(id) = pt.attribute("id").and_then(|s| s.trim().parse::<u8>().ok())
+                    else {
+                        continue;
+                    };
+                    if id == 0 {
+                        continue;
+                    }
+                    let Some(name_raw) = pt.attribute("name") else {
+                        continue;
+                    };
+                    let name = name_raw.trim().to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let clock_rate = pt
+                        .attribute("clockrate")
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(if content_is_video { 90000 } else { 48000 });
+                    let channels = pt
+                        .attribute("channels")
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(if content_is_audio && name.eq_ignore_ascii_case("opus") {
+                            2
+                        } else {
+                            0
+                        });
+                    let apt = pt
+                        .children()
+                        .filter(|c| c.has_tag_name("parameter"))
+                        .find(|c| {
+                            c.attribute("name")
+                                .map(|n| n.eq_ignore_ascii_case("apt"))
+                                .unwrap_or(false)
+                        })
+                        .and_then(|c| c.attribute("value"))
+                        .and_then(|v| v.trim().parse::<u8>().ok());
+                    let mut fmtp_parts: Vec<String> = Vec::new();
+                    for c in pt.children().filter(|c| c.has_tag_name("parameter")) {
+                        let Some(p_name) = c
+                            .attribute("name")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if p_name.eq_ignore_ascii_case("apt") {
+                            continue;
+                        }
+                        let p_val = c
+                            .attribute("value")
+                            .map(|v| v.trim().trim_matches(';').trim())
+                            .unwrap_or("");
+                        if p_val.is_empty() {
+                            fmtp_parts.push(p_name.to_string());
+                        } else {
+                            fmtp_parts.push(format!("{p_name}={p_val}"));
+                        }
+                    }
+                    let fmtp = fmtp_parts.join(";");
+                    let parsed_pt = JinglePayloadType {
+                        id,
+                        name: name.clone(),
+                        clock_rate,
+                        channels,
+                        apt,
+                        fmtp,
+                    };
+                    let offers_tcc = pt.children().any(|c| {
+                        c.has_tag_name("rtcp-fb")
+                            && c.attribute("type")
+                                .map(|t| t.trim().eq_ignore_ascii_case("transport-cc"))
+                                .unwrap_or(false)
+                    });
+                    if content_is_video {
+                        if name.eq_ignore_ascii_case("vp8") {
+                            if !vp8_pt_found {
+                                video_payload_type = id;
+                                vp8_pt_found = true;
                             }
+                            if offers_tcc {
+                                video_has_transport_cc = true;
+                            }
+                        }
+                        if !video_payload_types.iter().any(|p| p.id == id) {
+                            video_payload_types.push(parsed_pt);
+                        }
+                    } else if content_is_audio {
+                        if name.eq_ignore_ascii_case("opus") && offers_tcc {
+                            audio_has_transport_cc = true;
+                        }
+                        if !audio_payload_types.iter().any(|p| p.id == id) {
+                            audio_payload_types.push(parsed_pt);
+                        }
+                    }
+                }
+
+                for ext in desc.children().filter(|n| n.has_tag_name("rtp-hdrext")) {
+                    let Some(ext_id) = ext.attribute("id").and_then(|s| s.trim().parse::<u8>().ok())
+                    else {
+                        continue;
+                    };
+                    if ext_id == 0 {
+                        continue;
+                    }
+                    let uri = ext.attribute("uri").unwrap_or_default().trim();
+                    if uri == RTP_HDREXT_TWCC_URI {
+                        if content_is_video {
+                            video_twcc_ext_id = Some(ext_id);
+                        } else if content_is_audio {
+                            audio_twcc_ext_id = Some(ext_id);
+                        }
+                    }
+                }
+            }
+
+            for grp in desc.children().filter(|n| n.has_tag_name("ssrc-group")) {
+                let semantics = grp.attribute("semantics").unwrap_or_default().trim();
+                let is_repair_group = semantics.eq_ignore_ascii_case("FID")
+                    || semantics.eq_ignore_ascii_case("FEC")
+                    || semantics.eq_ignore_ascii_case("FEC-FR");
+                if !is_repair_group {
+                    continue;
+                }
+                let grp_ssrcs: Vec<u32> = grp
+                    .children()
+                    .filter(|c| c.has_tag_name("source"))
+                    .filter_map(|c| c.attribute("ssrc")?.trim().parse::<u32>().ok())
+                    .filter(|&s| s != 0)
+                    .collect();
+                if grp_ssrcs.len() >= 2 {
+                    let primary = grp_ssrcs[0];
+                    for &repair in &grp_ssrcs[1..] {
+                        if !secondary_repair_ssrcs.contains(&repair) {
+                            secondary_repair_ssrcs.push(repair);
+                        }
+                        if semantics.eq_ignore_ascii_case("FID")
+                            && !rtx_pairs.iter().any(|&(p, r)| p == primary && r == repair)
+                        {
+                            rtx_pairs.push((primary, repair));
                         }
                     }
                 }
@@ -506,7 +655,7 @@ pub fn parse_jingle_node(
             for src in desc.children().filter(|n| n.has_tag_name("source")) {
                 if let Some(ssrc_str) = src.attribute("ssrc") {
                     if let Ok(ssrc) = ssrc_str.parse::<u32>() {
-                        if is_video || desc.attribute("media") == Some("video") {
+                        if content_is_video {
                             if !video_sources.contains(&ssrc) {
                                 video_sources.push(ssrc);
                             }
@@ -659,11 +808,69 @@ pub fn parse_jingle_node(
                                     }
                                 }
                             }
+                            for group_idx in [1usize, 3usize] {
+                                if let Some(g_list) =
+                                    arr.get(group_idx).and_then(|v| v.as_array())
+                                {
+                                    for grp in g_list {
+                                        let semantics = grp
+                                            .get("s")
+                                            .or_else(|| grp.get("semantics"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .trim();
+                                        let is_repair = semantics.eq_ignore_ascii_case("FID")
+                                            || semantics.eq_ignore_ascii_case("FEC")
+                                            || semantics.eq_ignore_ascii_case("FEC-FR");
+                                        if !is_repair {
+                                            continue;
+                                        }
+                                        if let Some(ssrcs_arr) = grp
+                                            .get("ss")
+                                            .or_else(|| grp.get("ssrcs"))
+                                            .and_then(|v| v.as_array())
+                                        {
+                                            let parsed_ssrcs: Vec<u32> = ssrcs_arr
+                                                .iter()
+                                                .filter_map(|v| {
+                                                    v.as_u64()
+                                                        .or_else(|| {
+                                                            v.as_str()?.trim().parse::<u64>().ok()
+                                                        })
+                                                        .map(|n| n as u32)
+                                                })
+                                                .filter(|&s| s != 0)
+                                                .collect();
+                                            if parsed_ssrcs.len() >= 2 {
+                                                let primary = parsed_ssrcs[0];
+                                                for &repair in &parsed_ssrcs[1..] {
+                                                    if !secondary_repair_ssrcs.contains(&repair) {
+                                                        secondary_repair_ssrcs.push(repair);
+                                                    }
+                                                    if semantics.eq_ignore_ascii_case("FID")
+                                                        && !rtx_pairs
+                                                            .iter()
+                                                            .any(|&(p, r)| p == primary && r == repair)
+                                                    {
+                                                        rtx_pairs.push((primary, repair));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if !secondary_repair_ssrcs.is_empty() {
+        sources.retain(|s| !secondary_repair_ssrcs.contains(s));
+        video_sources.retain(|s| !secondary_repair_ssrcs.contains(s));
+        video_source_owners.retain(|(s, _)| !secondary_repair_ssrcs.contains(s));
     }
 
     if transport_info.candidates.is_empty()
@@ -693,8 +900,15 @@ pub fn parse_jingle_node(
         video_sources,
         video_source_owners,
         video_payload_type,
+        audio_payload_types,
+        video_payload_types,
+        rtx_pairs,
         has_data_channel,
         has_video,
+        audio_twcc_ext_id,
+        video_twcc_ext_id,
+        audio_has_transport_cc,
+        video_has_transport_cc,
     })
 }
 
@@ -953,6 +1167,48 @@ impl XmppBuilder {
         include_data_content: bool,
         include_video_content: bool,
     ) -> String {
+        Self::jingle_session_accept_with_negotiation(
+            focus_jid,
+            req_id,
+            my_jid,
+            endpoint_id,
+            sid,
+            ssrc,
+            video_ssrc,
+            video_payload_type,
+            cname,
+            msid,
+            ufrag,
+            pwd,
+            fingerprint_hash,
+            fingerprint,
+            candidate_xml,
+            include_data_content,
+            include_video_content,
+            JingleAcceptNegotiation::default(),
+        )
+    }
+
+    pub fn jingle_session_accept_with_negotiation(
+        focus_jid: &str,
+        req_id: &str,
+        my_jid: &str,
+        endpoint_id: &str,
+        sid: &str,
+        ssrc: u32,
+        video_ssrc: u32,
+        video_payload_type: u8,
+        cname: &str,
+        msid: &str,
+        ufrag: &str,
+        pwd: &str,
+        fingerprint_hash: &str,
+        fingerprint: &str,
+        candidate_xml: &str,
+        include_data_content: bool,
+        include_video_content: bool,
+        negotiation: JingleAcceptNegotiation,
+    ) -> String {
         let vtrack_id = generate_random_uuid_v4();
         let atrack_id = generate_random_uuid_v4();
         let ep_clean = if !endpoint_id.trim().is_empty() {
@@ -969,15 +1225,64 @@ impl XmppBuilder {
         let audio_src_name_attr = format!(r#" name="{ep_clean}-a0""#);
         let video_src_name_attr = format!(r#" name="{ep_clean}-v0" videoType="camera""#);
 
+        let (audio_payload_xml, audio_hdrext_xml, video_rtcp_fb_xml, video_hdrext_xml) =
+            match negotiation.policy {
+                JingleFeedbackPolicy::LegacyRembOnly => (
+                    r#"<payload-type id="111" name="opus" clockrate="48000" channels="2"/>"#
+                        .to_string(),
+                    String::new(),
+                    r#"<rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="goog-remb"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="ccm" subtype="fir"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="nack"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="nack" subtype="pli"/>"#
+                        .to_string(),
+                    String::new(),
+                ),
+                JingleFeedbackPolicy::NegotiateOfferedTwcc => {
+                    let audio_pt = if negotiation.audio_has_transport_cc {
+                        r#"<payload-type id="111" name="opus" clockrate="48000" channels="2"><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="transport-cc"/></payload-type>"#
+                            .to_string()
+                    } else {
+                        r#"<payload-type id="111" name="opus" clockrate="48000" channels="2"/>"#
+                            .to_string()
+                    };
+                    let audio_ext = negotiation
+                        .audio_twcc_ext_id
+                        .map(|id| {
+                            format!(
+                                r#"<rtp-hdrext xmlns="urn:xmpp:jingle:apps:rtp:rtp-hdrext:0" id="{id}" uri="{RTP_HDREXT_TWCC_URI}"/>"#
+                            )
+                        })
+                        .unwrap_or_default();
+                    let mut video_fb = String::from(
+                        r#"<rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="ccm" subtype="fir"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="nack"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="nack" subtype="pli"/>"#,
+                    );
+                    if negotiation.video_has_transport_cc {
+                        video_fb.push_str(
+                            r#"<rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="transport-cc"/>"#,
+                        );
+                    } else {
+                        video_fb.push_str(
+                            r#"<rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="goog-remb"/>"#,
+                        );
+                    }
+                    let video_ext = negotiation
+                        .video_twcc_ext_id
+                        .map(|id| {
+                            format!(
+                                r#"<rtp-hdrext xmlns="urn:xmpp:jingle:apps:rtp:rtp-hdrext:0" id="{id}" uri="{RTP_HDREXT_TWCC_URI}"/>"#
+                            )
+                        })
+                        .unwrap_or_default();
+                    (audio_pt, audio_ext, video_fb, video_ext)
+                }
+            };
+
         let video_section = if include_video_content && video_ssrc != 0 {
             let pt = if video_payload_type != 0 {
                 video_payload_type
             } else {
                 100
             };
-            let rtcp_fb = r#"<rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="goog-remb"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="ccm" subtype="fir"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="nack"/><rtcp-fb xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0" type="nack" subtype="pli"/>"#;
             format!(
-                r#"<content creator="initiator" name="video" senders="both"><description xmlns="urn:xmpp:jingle:apps:rtp:1" media="video"><payload-type id="{pt}" name="VP8" clockrate="90000">{rtcp_fb}</payload-type><rtcp-mux/><source xmlns="urn:xmpp:jingle:apps:rtp:ssma:0" ssrc="{video_ssrc}"{video_src_name_attr}><ssrc-info xmlns="http://jitsi.org/jitmeet" owner="{ep_clean}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="cname" value="{cname}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="msid" value="{msid} {vtrack_id}"/></source></description><transport xmlns="urn:xmpp:jingle:transports:ice-udp:1" ufrag="{ufrag}" pwd="{pwd}"><rtcp-mux/><fingerprint xmlns="urn:xmpp:jingle:apps:dtls:0" hash="{fingerprint_hash}" setup="active">{fingerprint}</fingerprint>{candidate_xml}</transport></content>"#,
+                r#"<content creator="initiator" name="video" senders="both"><description xmlns="urn:xmpp:jingle:apps:rtp:1" media="video"><payload-type id="{pt}" name="VP8" clockrate="90000">{rtcp_fb}</payload-type>{video_hdrext}<rtcp-mux/><source xmlns="urn:xmpp:jingle:apps:rtp:ssma:0" ssrc="{video_ssrc}"{video_src_name_attr}><ssrc-info xmlns="http://jitsi.org/jitmeet" owner="{ep_clean}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="cname" value="{cname}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="msid" value="{msid} {vtrack_id}"/></source></description><transport xmlns="urn:xmpp:jingle:transports:ice-udp:1" ufrag="{ufrag}" pwd="{pwd}"><rtcp-mux/><fingerprint xmlns="urn:xmpp:jingle:apps:dtls:0" hash="{fingerprint_hash}" setup="active">{fingerprint}</fingerprint>{candidate_xml}</transport></content>"#,
                 ufrag = escape_xml_attr(ufrag),
                 pwd = escape_xml_attr(pwd),
                 fingerprint_hash = escape_xml_attr(fingerprint_hash),
@@ -990,7 +1295,8 @@ impl XmppBuilder {
                 msid = escape_xml_attr(msid),
                 vtrack_id = vtrack_id,
                 pt = pt,
-                rtcp_fb = rtcp_fb,
+                rtcp_fb = video_rtcp_fb_xml,
+                video_hdrext = video_hdrext_xml,
             )
         } else {
             String::new()
@@ -1021,13 +1327,15 @@ impl XmppBuilder {
         );
 
         format!(
-            r#"<iq to="{to}" type="set" id="{id}" xmlns="jabber:client"><jingle xmlns="urn:xmpp:jingle:1" action="session-accept" initiator="{init}" responder="{resp}" sid="{sid}">{group_section}<content creator="initiator" name="audio" senders="both"><description xmlns="urn:xmpp:jingle:apps:rtp:1" media="audio"><payload-type id="111" name="opus" clockrate="48000" channels="2"/><rtcp-mux/><source xmlns="urn:xmpp:jingle:apps:rtp:ssma:0" ssrc="{ssrc}"{audio_src_name_attr}><ssrc-info xmlns="http://jitsi.org/jitmeet" owner="{ep_clean}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="cname" value="{cname}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="msid" value="{msid} {atrack_id}"/></source></description><transport xmlns="urn:xmpp:jingle:transports:ice-udp:1" ufrag="{ufrag}" pwd="{pwd}"><rtcp-mux/><fingerprint xmlns="urn:xmpp:jingle:apps:dtls:0" hash="{fp_hash}" setup="active">{fp}</fingerprint>{candidate_xml}</transport></content>{video_section}{data_section}</jingle></iq>"#,
+            r#"<iq to="{to}" type="set" id="{id}" xmlns="jabber:client"><jingle xmlns="urn:xmpp:jingle:1" action="session-accept" initiator="{init}" responder="{resp}" sid="{sid}">{group_section}<content creator="initiator" name="audio" senders="both"><description xmlns="urn:xmpp:jingle:apps:rtp:1" media="audio">{audio_payload}{audio_hdrext}<rtcp-mux/><source xmlns="urn:xmpp:jingle:apps:rtp:ssma:0" ssrc="{ssrc}"{audio_src_name_attr}><ssrc-info xmlns="http://jitsi.org/jitmeet" owner="{ep_clean}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="cname" value="{cname}"/><parameter xmlns="urn:xmpp:jingle:apps:rtp:1" name="msid" value="{msid} {atrack_id}"/></source></description><transport xmlns="urn:xmpp:jingle:transports:ice-udp:1" ufrag="{ufrag}" pwd="{pwd}"><rtcp-mux/><fingerprint xmlns="urn:xmpp:jingle:apps:dtls:0" hash="{fp_hash}" setup="active">{fp}</fingerprint>{candidate_xml}</transport></content>{video_section}{data_section}</jingle></iq>"#,
             to = escape_xml_attr(focus_jid),
             id = escape_xml_attr(req_id),
             init = escape_xml_attr(focus_jid),
             resp = escape_xml_attr(my_jid),
             sid = escape_xml_attr(sid),
             group_section = group_section,
+            audio_payload = audio_payload_xml,
+            audio_hdrext = audio_hdrext_xml,
             ssrc = ssrc,
             audio_src_name_attr = audio_src_name_attr,
             ep_clean = ep_clean,

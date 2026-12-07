@@ -124,7 +124,7 @@ pub const WRTC_XMPP_RAW_WS_CHANNEL_CAPACITY: usize = 32;
 pub const WRTC_DUPLEX_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 /// Параметры микро-батчирования и коалесценции пакетов в WebRTC.
-pub const WRTC_BATCHER_MAX_BYTES: usize = 16384;
+pub const WRTC_BATCHER_MAX_BYTES: usize = 4096;
 pub const WRTC_BATCHER_MAX_DELAY_MS: u64 = 2;
 pub const WRTC_VIDEO_BATCH_MAX_PACKETS: usize = 16;
 pub const WRTC_UPLINK_BURST_MAX_PACKETS: usize = 64;
@@ -132,6 +132,7 @@ pub const WRTC_UPLINK_BURST_MAX_PACKETS: usize = 64;
 /// Внутренние интервалы опроса ICE, ретраев DataChannel и фоновых задач.
 pub const WRTC_ICE_GATHER_POLL_ATTEMPTS: usize = 50;
 pub const WRTC_ICE_GATHER_POLL_INTERVAL_MS: u64 = 30;
+pub const WRTC_P2P_ICE_GATHER_POLL_ATTEMPTS: usize = 60;
 pub const WRTC_P2P_ICE_GATHER_POLL_INTERVAL_MS: u64 = 50;
 pub const WRTC_DC_SEND_MAX_RETRIES: usize = 3;
 pub const WRTC_DC_SEND_RETRY_DELAY_MS: u64 = 10;
@@ -147,7 +148,9 @@ pub const WRTC_HANDSHAKE_PROCESS_TIMEOUT_SECS: u64 = 10;
 pub const WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS: u64 = 5;
 
 /// Таймаут чтения входящих кадров из канала Colibri WebSocket до его фонового переподключения (в секундах).
-pub const WRTC_COLIBRI_WS_READ_TIMEOUT_SECS: u64 = 25;
+pub const WRTC_COLIBRI_WS_READ_TIMEOUT_SECS: u64 = 15;
+/// Таймаут ожидания входящего ответа/трафика по Colibri WebSocket после отправки активного зонда (Ping / ASTP).
+pub const WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS: u64 = 6;
 
 /// Параметры обхода L4 ECMP / LAG Hash Slicing (Fast TCP Ephemeral Port Hopping и Multi-Socket UDP ICE).
 pub const WRTC_TCP_PORT_HOP_ATTEMPTS: usize = 8;
@@ -249,3 +252,94 @@ pub fn normalize_ssh_banner(custom: Option<&str>) -> String {
 /// Максимальное количество пакетов в очереди джиттера до принудительного сброса.
 pub const MAX_PENDING_JITTER_PACKETS: usize = 256;
 
+// =========================================================================
+// Константы пула WebSocket-транспорта (WSS ?pool=N)
+// =========================================================================
+
+/// Магический заголовок кадра привязки вторичного сокета к существующей сессии WS (`MUX_BIND`).
+pub const WS_MUX_BIND_MAGIC: &[u8; 8] = b"ANETMUX1";
+/// Магический заголовок подтверждения привязки вторичного сокета (`MUX_ACK`).
+pub const WS_MUX_ACK_MAGIC: &[u8; 8] = b"ANETOK01";
+/// Количество параллельных WebSocket-соединений в пуле по умолчанию и потолок.
+pub const WS_DEFAULT_POOL_SIZE: usize = 4;
+pub const WS_MAX_POOL_SIZE: usize = 8;
+/// Бюджет коалесценции на один сокет при активном мульти-сокетном пуле (16 КБ позволяет
+/// распределять крупные пачки параллельно между всеми сокетами пула).
+pub const WS_POOL_COALESCE_BUDGET_BYTES: usize = 16 * 1024;
+/// Бюджет коалесценции при одном активном сокете (64 КБ).
+pub const WS_DEFAULT_SINGLE_COALESCE_BUDGET_BYTES: usize = COALESCE_BUDGET_BYTES;
+/// Параметры окна переупорядочивания входящих пакетов для пула WebSocket.
+pub const WS_REASSEMBLY_QUEUE_MAX_SIZE: usize = 2048;
+pub const WS_REASSEMBLY_GAP_TIMEOUT_MS: u64 = 60;
+/// Таймауты записи, закрытия и рукопожатия WebSocket.
+pub const WS_DEFAULT_WRITE_TIMEOUT_MS: u64 = 10_000;
+pub const WS_DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000;
+pub const WS_DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+/// Интервалы keepalive Ping для сервера и клиента WebSocket.
+pub const WS_DEFAULT_SERVER_PING_MIN_SECS: u64 = 22;
+pub const WS_DEFAULT_SERVER_PING_MAX_SECS: u64 = 52;
+pub const WS_DEFAULT_CLIENT_PING_MIN_SECS: u64 = 25;
+pub const WS_DEFAULT_CLIENT_PING_MAX_SECS: u64 = 50;
+/// Размеры фреймов и буферов tokio-tungstenite WebSocket.
+pub const WS_DEFAULT_MAX_MESSAGE_SIZE: usize = 256 * 1024;
+pub const WS_DEFAULT_READ_BUFFER_SIZE: usize = 128 * 1024;
+pub const WS_DEFAULT_WRITE_BUFFER_SIZE: usize = 128 * 1024;
+pub const WS_DEFAULT_MAX_WRITE_BUFFER_SIZE: usize = 512 * 1024;
+/// Размеры клиентских очередей пакетов для WebSocket-транспорта.
+pub const WS_DEFAULT_TX_QUEUE_CAPACITY: usize = 512;
+pub const WS_DEFAULT_DOWNLINK_QUEUE_CAPACITY: usize = 1024;
+/// Лимиты и задержки ретраев `WS_MUX_BIND` до эскалации к полному ASTP-реконнекту.
+pub const WS_DEFAULT_BIND_MAX_RETRIES: u32 = 3;
+pub const WS_DEFAULT_BIND_REJECT_MAX_RETRIES: u32 = 2;
+pub const WS_DEFAULT_BIND_RETRY_MIN_MS: u64 = 500;
+pub const WS_DEFAULT_BIND_RETRY_MAX_MS: u64 = 1_500;
+/// Задержки между попытками `reconnect_astp_session` и окно resume-сессии на сервере.
+pub const WS_DEFAULT_RECONNECT_RETRY_MIN_MS: u64 = 350;
+pub const WS_DEFAULT_RECONNECT_RETRY_MAX_MS: u64 = 1_400;
+pub const WS_DEFAULT_RESUME_WINDOW_SECS: u64 = 45;
+
+// =========================================================================
+// Константы HTTP-транспорта (AHTTP / Cloudflare & CDN friendly)
+// =========================================================================
+
+pub const AHTTP_DEFAULT_HANDSHAKE_PATH: &str = "/handshake";
+pub const AHTTP_DEFAULT_AUTH_PATH: &str = "/auth";
+pub const AHTTP_DEFAULT_TRAFFIC_PATH: &str = "/traffic";
+pub const AHTTP_DEFAULT_SESSION_ID_HEADER: &str = "X-Session-Id";
+pub const AHTTP_DEFAULT_SESSION_ID_QUERY_PARAM: &str = "session_id";
+pub const AHTTP_DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const AHTTP_DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const AHTTP_DEFAULT_READ_TIMEOUT_MS: u64 = 15_000;
+pub const AHTTP_DEFAULT_WRITE_TIMEOUT_MS: u64 = 15_000;
+pub const AHTTP_DEFAULT_IDLE_KEEPALIVE_TIMEOUT_SECS: u64 = 75;
+pub const AHTTP_DEFAULT_SESSION_GC_INTERVAL_SECS: u64 = 15;
+pub const AHTTP_DEFAULT_REASSEMBLY_QUEUE_MAX_SIZE: usize = 1024;
+pub const AHTTP_DEFAULT_REASSEMBLY_GAP_TIMEOUT_MS: u64 = 150;
+pub const AHTTP_DEFAULT_SERVER_COALESCE_BUDGET_BYTES: usize = 131_072;
+pub const AHTTP_DEFAULT_SERVER_POLL_TIMEOUT_MS: u64 = 25;
+pub const AHTTP_DEFAULT_SERVER_IDLE_POLL_TIMEOUT_MS: u64 = 1_500;
+pub const AHTTP_DEFAULT_SERVER_HEAVY_UPLINK_THRESHOLD_BYTES: usize = 8192;
+pub const AHTTP_DEFAULT_SERVER_COALESCE_MAX_WAIT_MS: u64 = 4;
+pub const AHTTP_DEFAULT_SERVER_COALESCE_GAP_TIMEOUT_US: u64 = 1_000;
+
+pub const AHTTP_DEFAULT_TX_QUEUE_CAPACITY: usize = 256;
+pub const AHTTP_DEFAULT_DOWNLINK_QUEUE_CAPACITY: usize = 512;
+pub const AHTTP_DEFAULT_MICRO_COALESCE_US: u64 = 500;
+pub const AHTTP_DEFAULT_MICRO_COALESCE_MIN_BYTES: usize = 256;
+pub const AHTTP_DEFAULT_MAX_IDLE_POLLS: usize = 1;
+pub const AHTTP_DEFAULT_IDLE_POLL_INTERVAL_MS: u64 = 25;
+pub const AHTTP_DEFAULT_IDLE_BACKOFF_MAX_MS: u64 = 500;
+pub const AHTTP_DEFAULT_MAX_RETRIES: u32 = 4;
+pub const AHTTP_DEFAULT_RETRY_BASE_MS: u64 = 100;
+pub const AHTTP_DEFAULT_RETRY_MAX_MS: u64 = 3_000;
+pub const AHTTP_DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 6;
+pub const AHTTP_DEFAULT_RECONNECT_RETRY_MIN_MS: u64 = 350;
+pub const AHTTP_DEFAULT_RECONNECT_RETRY_MAX_MS: u64 = 1_500;
+/// По умолчанию используем потоковый `GET /traffic` (`Transfer-Encoding: chunked`) вместо короткого long-poll.
+pub const AHTTP_DEFAULT_STREAM_DOWNLINK: bool = true;
+/// Максимальная длительность одного потокового `GET /traffic` на сервере (сек) до плановой ротации (ниже 100s лимита Cloudflare).
+pub const AHTTP_DEFAULT_STREAM_MAX_DURATION_SECS: u64 = 55;
+/// Интервал пустых зашифрованных keepalive-кадров в потоковом `GET /traffic` при простое (сек, 0 = выкл).
+pub const AHTTP_DEFAULT_STREAM_KEEPALIVE_SECS: u64 = 20;
+/// Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` на клиенте (сек).
+pub const AHTTP_DEFAULT_STREAM_READ_TIMEOUT_SECS: u64 = 35;

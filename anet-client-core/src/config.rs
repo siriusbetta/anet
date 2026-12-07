@@ -285,6 +285,18 @@ pub struct ServerConfig {
     #[serde(default, deserialize_with = "deserialize_weight")]
     pub weigth: Option<i32>,
 
+    /// Bounds for SSH session rotation (0 disables rotation).
+    #[serde(default = "default_ssh_min_session_secs")]
+    pub ssh_min_session_secs: u64,
+    #[serde(default = "default_ssh_max_session_secs")]
+    pub ssh_max_session_secs: u64,
+
+    /// Bounds for VNC session rotation (0 disables rotation).
+    #[serde(default = "default_vnc_min_session_secs")]
+    pub vnc_min_session_secs: u64,
+    #[serde(default = "default_vnc_max_session_secs")]
+    pub vnc_max_session_secs: u64,
+
     /// Bounds for a browser-like WebSocket session rotation.
     #[serde(default = "default_websocket_min_session_secs")]
     pub websocket_min_session_secs: u64,
@@ -304,10 +316,26 @@ pub struct ServerConfig {
     #[serde(default)]
     pub wrtc_use_turn: Option<bool>,
 
+    /// Принудительный приоритет TURNS Proxy (TCP:443) над UDP STUN/TURN для условий БС
+    #[serde(default)]
+    pub wrtc_turns_priority: Option<bool>,
+
     /// Опциональное переопределение TLS-отпечатка для конкретного сервера:
     /// "auto" | "chrome" | "firefox" | "safari" | "randomized"
     #[serde(default)]
     pub tls_fingerprint: Option<anet_common::boring_tls::TlsFingerprint>,
+
+    /// Опциональное включение L4-фрагментации TLS ClientHello (`tlshello`) для данного сервера
+    #[serde(default)]
+    pub tls_frag_enabled: Option<bool>,
+
+    /// Опциональный размер куска `tlshello` в стиле Xcore (`"10..20"`, `"16"`) для данного сервера
+    #[serde(default)]
+    pub tls_frag_length: Option<String>,
+
+    /// Опциональная пауза между кусками `tlshello` в мс (`"0"`, `"1..5"`) для данного сервера
+    #[serde(default)]
+    pub tls_frag_delay_ms: Option<String>,
 
     /// Опциональное переопределение защиты от активного спуфинга ТСПУ для этого сервера.
     #[serde(default)]
@@ -335,6 +363,10 @@ impl Default for ServerConfig {
             group_id: None,
             weight: None,
             weigth: None,
+            ssh_min_session_secs: default_ssh_min_session_secs(),
+            ssh_max_session_secs: default_ssh_max_session_secs(),
+            vnc_min_session_secs: default_vnc_min_session_secs(),
+            vnc_max_session_secs: default_vnc_max_session_secs(),
             websocket_min_session_secs: default_websocket_min_session_secs(),
             websocket_max_session_secs: default_websocket_max_session_secs(),
             wrtc_media_keepalive_interval_ms: None,
@@ -343,7 +375,11 @@ impl Default for ServerConfig {
             wrtc_fallback_jvb_port: None,
             wrtc_mode: None,
             wrtc_use_turn: None,
+            wrtc_turns_priority: None,
             tls_fingerprint: None,
+            tls_frag_enabled: None,
+            tls_frag_length: None,
+            tls_frag_delay_ms: None,
             tls_verify_peer: None,
             tls_pin_sha256: None,
             tls_ca_cert: None,
@@ -404,6 +440,29 @@ impl ServerConfig {
         if let Some(ref ca) = self.tls_ca_cert {
             cfg.ca_cert = Some(ca.clone());
         }
+        if let Some(enabled) = self.tls_frag_enabled {
+            cfg.tls_frag.enabled = enabled;
+        }
+        if let Some(ref raw_len) = self.tls_frag_length {
+            let (min_len, max_len) = anet_common::config::parse_range_pair(
+                raw_len,
+                cfg.tls_frag.min_len as u64,
+                cfg.tls_frag.max_len as u64,
+                1,
+            );
+            cfg.tls_frag.min_len = min_len as usize;
+            cfg.tls_frag.max_len = max_len as usize;
+        }
+        if let Some(ref raw_delay) = self.tls_frag_delay_ms {
+            let (min_d, max_d) = anet_common::config::parse_range_pair(
+                raw_delay,
+                cfg.tls_frag.min_delay_ms,
+                cfg.tls_frag.max_delay_ms,
+                0,
+            );
+            cfg.tls_frag.min_delay_ms = min_d;
+            cfg.tls_frag.max_delay_ms = max_d;
+        }
 
         if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
             for (k, v) in parsed_url.query_pairs() {
@@ -424,6 +483,32 @@ impl ServerConfig {
                             cfg.pin_sha256 = Some(v.into_owned());
                         }
                     }
+                    "tls_frag" | "tls_frag_enabled" => {
+                        cfg.tls_frag.enabled = !matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "0" | "false" | "no" | "off"
+                        );
+                    }
+                    "tfrag" | "tls_frag_length" => {
+                        let (min_len, max_len) = anet_common::config::parse_range_pair(
+                            &v,
+                            cfg.tls_frag.min_len as u64,
+                            cfg.tls_frag.max_len as u64,
+                            1,
+                        );
+                        cfg.tls_frag.min_len = min_len as usize;
+                        cfg.tls_frag.max_len = max_len as usize;
+                    }
+                    "tdelay" | "tls_frag_delay_ms" => {
+                        let (min_d, max_d) = anet_common::config::parse_range_pair(
+                            &v,
+                            cfg.tls_frag.min_delay_ms,
+                            cfg.tls_frag.max_delay_ms,
+                            0,
+                        );
+                        cfg.tls_frag.min_delay_ms = min_d;
+                        cfg.tls_frag.max_delay_ms = max_d;
+                    }
                     _ => {}
                 }
             }
@@ -438,6 +523,20 @@ impl ServerConfig {
         Ok(format!("{}:{}", host, port))
     }
 
+    pub fn websocket_pool_size(&self) -> usize {
+        let mut pool = anet_common::consts::WS_DEFAULT_POOL_SIZE;
+        if let Ok(parsed) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed.query_pairs() {
+                if matches!(k.as_ref(), "pool" | "mux") {
+                    if let Ok(val) = v.trim().parse::<usize>() {
+                        pool = val.clamp(1, anet_common::consts::WS_MAX_POOL_SIZE);
+                    }
+                }
+            }
+        }
+        pool
+    }
+
     pub fn websocket_url(&self) -> anyhow::Result<String> {
         let mode = self.mode()?;
         anyhow::ensure!(mode == TransportMode::Websocket, "DSN '{}' is not a websocket endpoint", self.dsn);
@@ -448,7 +547,19 @@ impl ServerConfig {
                     .filter(|(k, _)| {
                         !matches!(
                             k.as_ref(),
-                            "fp" | "tls_fingerprint" | "verify" | "tls_verify_peer" | "pin" | "tls_pin_sha256"
+                            "fp" | "tls_fingerprint"
+                                | "verify"
+                                | "tls_verify_peer"
+                                | "pin"
+                                | "tls_pin_sha256"
+                                | "tls_frag"
+                                | "tls_frag_enabled"
+                                | "tfrag"
+                                | "tls_frag_length"
+                                | "tdelay"
+                                | "tls_frag_delay_ms"
+                                | "pool"
+                                | "mux"
                         )
                     })
                     .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -510,6 +621,10 @@ fn default_timeout_secs() -> u64 {
     10
 }
 
+fn default_ssh_min_session_secs() -> u64 { 8 * 60 }
+fn default_ssh_max_session_secs() -> u64 { 25 * 60 }
+fn default_vnc_min_session_secs() -> u64 { 8 * 60 }
+fn default_vnc_max_session_secs() -> u64 { 25 * 60 }
 fn default_websocket_min_session_secs() -> u64 { 8 * 60 }
 fn default_websocket_max_session_secs() -> u64 { 25 * 60 }
 
@@ -551,7 +666,7 @@ where
     deserializer.deserialize_option(WeightVisitor)
 }
 
-// Новая расширенная структура для настройки HTTP-транспорта на стороне клиента
+// Расширенная конфигурация HTTP-транспорта на стороне клиента (секция `[ahttp]` в `client.toml`)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct AhttpConfig {
@@ -568,6 +683,44 @@ pub struct AhttpConfig {
     pub poll_timeout_ms: u64,
     pub concurrency: usize,
     pub reassembly_queue_max_size: usize,
+    /// Таймаут ожидания пропавшего/задержанного пакета при разрыве последовательности (мс).
+    pub reassembly_gap_timeout_ms: u64,
+    /// Емкость исходящей очереди пакетов (TUN -> AHTTP, защита от bufferbloat).
+    pub tx_queue_capacity: usize,
+    /// Емкость входящей очереди батчей (AHTTP -> ReassemblyQueue).
+    pub downlink_queue_capacity: usize,
+    /// Длительность микро-коалесценции тяжелого uplink-трафика (мкс, 0 отключает).
+    pub micro_coalesce_us: u64,
+    /// Минимальный размер накопленного батча (байт), при котором срабатывает `micro_coalesce_us`.
+    pub micro_coalesce_min_bytes: usize,
+    /// Максимум одновременных пустых idle long-poll запросов (`1` для CDN/CF, `0` — без ограничения).
+    pub max_idle_polls: usize,
+    /// Базовая пауза после пустого ответа сервера без данных (мс).
+    pub idle_poll_interval_ms: u64,
+    /// Потолок адаптивного backoff в состоянии полного простоя (мс).
+    pub idle_backoff_max_ms: u64,
+    /// Максимум повторных попыток одного HTTP-запроса при ошибках CDN (`429`/`502`/`503`/`52x`/сеть).
+    pub max_retries: u32,
+    /// Начальная задержка экспоненциального отката при ретрае HTTP-запроса (мс).
+    pub retry_base_ms: u64,
+    /// Максимальная задержка экспоненциального отката и потолок учёта `Retry-After` (мс).
+    pub retry_max_ms: u64,
+    /// Порог подряд идущих проваленных транзакций до запуска переподключения ASTP-сессии.
+    pub max_consecutive_failures: u32,
+    /// Общий таймаут цикла ASTP session-resume/reconnect (сек). При `None`: `server.timeout_secs.max(10) * 3`.
+    pub reconnect_timeout_secs: Option<u64>,
+    /// Минимальная пауза между попытками переподключения ASTP-сессии (мс).
+    pub reconnect_retry_min_ms: u64,
+    /// Максимальная пауза между попытками переподключения ASTP-сессии (мс).
+    pub reconnect_retry_max_ms: u64,
+    /// Прерывать транспорт и пересоздавать TUN, если после реконнекта сервер выдал новый IP/шлюз.
+    pub abort_on_ip_change: bool,
+    /// Передавать `session_id` в HTTP-заголовке (`session_id_header`) вместо query-параметра URL.
+    pub send_session_in_header: bool,
+    /// Имя HTTP-заголовка для `session_id` при `send_session_in_header = true`.
+    pub session_id_header: String,
+    /// Имя query-параметра URL для `session_id` при `send_session_in_header = false`.
+    pub session_id_query_param: String,
 
     pub http2_adaptive_window: bool,
     pub http2_initial_stream_window_size: Option<u32>,
@@ -577,6 +730,11 @@ pub struct AhttpConfig {
     pub http2_keep_alive_interval_secs: Option<u64>,
     pub http2_keep_alive_timeout_secs: Option<u64>,
     pub http2_keep_alive_while_idle: bool,
+    /// Раздельный потоковый `GET /traffic` (HTTP/1.1 chunked / HTTP/2 DATA stream).
+    /// При `?cdn=1`, `?poll=1` или `?stream=0` в DSN автоматически отключается в пользу конечных poll-ответов.
+    pub stream_downlink: bool,
+    /// Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` (сек).
+    pub stream_read_timeout_secs: u64,
 }
 
 impl Default for AhttpConfig {
@@ -587,14 +745,36 @@ impl Default for AhttpConfig {
             tcp_pool_size: Some(1),
             tcp_nodelay: true,
             timeout_secs: 10,
-            handshake_path: "/handshake".to_string(),
-            auth_path: "/auth".to_string(),
-            traffic_path: "/traffic".to_string(),
+            handshake_path: anet_common::consts::AHTTP_DEFAULT_HANDSHAKE_PATH.to_string(),
+            auth_path: anet_common::consts::AHTTP_DEFAULT_AUTH_PATH.to_string(),
+            traffic_path: anet_common::consts::AHTTP_DEFAULT_TRAFFIC_PATH.to_string(),
             coalesce_budget_bytes: 65536,
             uplink_coalesce_budget_bytes: None,
             poll_timeout_ms: 10,
             concurrency: 8,
-            reassembly_queue_max_size: 1024,
+            reassembly_queue_max_size:
+                anet_common::consts::AHTTP_DEFAULT_REASSEMBLY_QUEUE_MAX_SIZE,
+            reassembly_gap_timeout_ms:
+                anet_common::consts::AHTTP_DEFAULT_REASSEMBLY_GAP_TIMEOUT_MS,
+            tx_queue_capacity: anet_common::consts::AHTTP_DEFAULT_TX_QUEUE_CAPACITY,
+            downlink_queue_capacity: anet_common::consts::AHTTP_DEFAULT_DOWNLINK_QUEUE_CAPACITY,
+            micro_coalesce_us: anet_common::consts::AHTTP_DEFAULT_MICRO_COALESCE_US,
+            micro_coalesce_min_bytes: anet_common::consts::AHTTP_DEFAULT_MICRO_COALESCE_MIN_BYTES,
+            max_idle_polls: anet_common::consts::AHTTP_DEFAULT_MAX_IDLE_POLLS,
+            idle_poll_interval_ms: anet_common::consts::AHTTP_DEFAULT_IDLE_POLL_INTERVAL_MS,
+            idle_backoff_max_ms: anet_common::consts::AHTTP_DEFAULT_IDLE_BACKOFF_MAX_MS,
+            max_retries: anet_common::consts::AHTTP_DEFAULT_MAX_RETRIES,
+            retry_base_ms: anet_common::consts::AHTTP_DEFAULT_RETRY_BASE_MS,
+            retry_max_ms: anet_common::consts::AHTTP_DEFAULT_RETRY_MAX_MS,
+            max_consecutive_failures: anet_common::consts::AHTTP_DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            reconnect_timeout_secs: None,
+            reconnect_retry_min_ms: anet_common::consts::AHTTP_DEFAULT_RECONNECT_RETRY_MIN_MS,
+            reconnect_retry_max_ms: anet_common::consts::AHTTP_DEFAULT_RECONNECT_RETRY_MAX_MS,
+            abort_on_ip_change: true,
+            send_session_in_header: false,
+            session_id_header: anet_common::consts::AHTTP_DEFAULT_SESSION_ID_HEADER.to_string(),
+            session_id_query_param: anet_common::consts::AHTTP_DEFAULT_SESSION_ID_QUERY_PARAM
+                .to_string(),
 
             http2_adaptive_window: false,
             http2_initial_stream_window_size: None,
@@ -604,7 +784,227 @@ impl Default for AhttpConfig {
             http2_keep_alive_interval_secs: Some(20),
             http2_keep_alive_timeout_secs: Some(10),
             http2_keep_alive_while_idle: true,
+            stream_downlink: anet_common::consts::AHTTP_DEFAULT_STREAM_DOWNLINK,
+            stream_read_timeout_secs: anet_common::consts::AHTTP_DEFAULT_STREAM_READ_TIMEOUT_SECS,
         }
+    }
+}
+
+impl AhttpConfig {
+    pub fn effective_reassembly_gap_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.reassembly_gap_timeout_ms.max(1))
+    }
+
+    pub fn effective_tx_queue_capacity(&self) -> usize {
+        self.tx_queue_capacity.max(16)
+    }
+
+    pub fn effective_downlink_queue_capacity(&self) -> usize {
+        self.downlink_queue_capacity.max(16)
+    }
+
+    pub fn effective_micro_coalesce(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.micro_coalesce_us)
+    }
+
+    pub fn effective_retry_base_ms(&self) -> u64 {
+        self.retry_base_ms.max(10)
+    }
+
+    pub fn effective_retry_max_ms(&self) -> u64 {
+        self.retry_max_ms.max(self.effective_retry_base_ms())
+    }
+
+    pub fn effective_reconnect_timeout(&self, server_timeout_secs: u64) -> std::time::Duration {
+        let secs = self
+            .reconnect_timeout_secs
+            .unwrap_or_else(|| server_timeout_secs.max(10) * 3)
+            .max(1);
+        std::time::Duration::from_secs(secs)
+    }
+
+    pub fn random_reconnect_retry_delay(&self) -> std::time::Duration {
+        use rand::Rng;
+        let min = self.reconnect_retry_min_ms.max(50);
+        let max = self.reconnect_retry_max_ms.max(min);
+        std::time::Duration::from_millis(rand::rngs::OsRng.gen_range(min..=max))
+    }
+
+    pub fn effective_session_id_query_param(&self) -> &str {
+        let trimmed = self.session_id_query_param.trim();
+        if trimmed.is_empty() {
+            anet_common::consts::AHTTP_DEFAULT_SESSION_ID_QUERY_PARAM
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_stream_read_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_read_timeout_secs.max(5))
+    }
+}
+
+/// Конфигурация транспорта WebSocket на стороне клиента (секция `[websocket]` в `client.toml`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WebSocketConfig {
+    /// Максимальный размер скользящего окна переупорядочивания входящих пакетов (`ReassemblyQueue`)
+    /// при работе мульти-сокетного пула `WSS ?pool=N`.
+    pub reassembly_queue_max_size: usize,
+    /// Таймаут ожидания пропавшего/задержанного пакета при разрыве последовательности (мс).
+    pub reassembly_gap_timeout_ms: u64,
+    /// Таймаут отправки одного WebSocket-фрейма (мс). Защищает от зависания на «чёрной дыре» TCP.
+    pub write_timeout_ms: u64,
+    /// Таймаут закрытия WebSocket-сокета (мс).
+    pub close_timeout_ms: u64,
+    /// Таймаут TCP + TLS + HTTP Upgrade (и `WS_MUX_BIND`) одного WebSocket-соединения (сек).
+    pub handshake_timeout_secs: u64,
+    /// Минимальный интервал отправки клиентского keepalive Ping (сек).
+    pub ping_interval_min_secs: u64,
+    /// Максимальный интервал отправки клиентского keepalive Ping (сек).
+    pub ping_interval_max_secs: u64,
+    /// Емкость исходящей очереди пакетов клиента из TUN в WS-пул (защита от bufferbloat).
+    pub tx_queue_capacity: usize,
+    /// Емкость входящей очереди батчей из WS-пула в `ReassemblyQueue`.
+    pub downlink_queue_capacity: usize,
+    /// Бюджет коалесценции пакетов на один сокет при `active_slots > 1` (байт).
+    pub pool_coalesce_budget_bytes: usize,
+    /// Бюджет коалесценции пакетов при одном активном сокете (байт).
+    pub single_coalesce_budget_bytes: usize,
+    /// Максимальный размер одного WebSocket-сообщения/фрейма `tokio-tungstenite` (байт).
+    pub max_message_size: usize,
+    /// Размер буфера чтения WebSocket-потока (байт).
+    pub read_buffer_size: usize,
+    /// Стартовый размер буфера записи WebSocket-потока (байт).
+    pub write_buffer_size: usize,
+    /// Верхний лимит буфера записи WebSocket-потока (байт).
+    pub max_write_buffer_size: usize,
+    /// Максимум подряд неудачных попыток `WS_MUX_BIND` при `active_slots > 0` до эскалации
+    /// к полному ASTP-переподключению (`0` — не ограничивать).
+    pub bind_max_retries: u32,
+    /// Максимум явных отклонений `WS_MUX_BIND` сервером при `active_slots > 0` до эскалации
+    /// к полному ASTP-переподключению (`0` — не ограничивать).
+    pub bind_reject_max_retries: u32,
+    /// Минимальная пауза перед повтором `WS_MUX_BIND` (мс).
+    pub bind_retry_min_ms: u64,
+    /// Максимальная пауза перед повтором `WS_MUX_BIND` (мс).
+    pub bind_retry_max_ms: u64,
+    /// Общий таймаут цикла `reconnect_astp_session` (сек).
+    /// При `None` вычисляется как `server.timeout_secs.max(10) * 3`.
+    pub reconnect_timeout_secs: Option<u64>,
+    /// Минимальная пауза между попытками `reconnect_astp_session` (мс).
+    pub reconnect_retry_min_ms: u64,
+    /// Максимальная пауза между попытками `reconnect_astp_session` (мс).
+    pub reconnect_retry_max_ms: u64,
+    /// Немедленно прерывать цикл `reconnect_astp_session`, если сервер выдал новый
+    /// туннельный IP/шлюз (чтобы ядро клиента сразу перенастроило TUN).
+    pub abort_on_ip_change: bool,
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self {
+            reassembly_queue_max_size: anet_common::consts::WS_REASSEMBLY_QUEUE_MAX_SIZE,
+            reassembly_gap_timeout_ms: anet_common::consts::WS_REASSEMBLY_GAP_TIMEOUT_MS,
+            write_timeout_ms: anet_common::consts::WS_DEFAULT_WRITE_TIMEOUT_MS,
+            close_timeout_ms: anet_common::consts::WS_DEFAULT_CLOSE_TIMEOUT_MS,
+            handshake_timeout_secs: anet_common::consts::WS_DEFAULT_HANDSHAKE_TIMEOUT_SECS,
+            ping_interval_min_secs: anet_common::consts::WS_DEFAULT_CLIENT_PING_MIN_SECS,
+            ping_interval_max_secs: anet_common::consts::WS_DEFAULT_CLIENT_PING_MAX_SECS,
+            tx_queue_capacity: anet_common::consts::WS_DEFAULT_TX_QUEUE_CAPACITY,
+            downlink_queue_capacity: anet_common::consts::WS_DEFAULT_DOWNLINK_QUEUE_CAPACITY,
+            pool_coalesce_budget_bytes: anet_common::consts::WS_POOL_COALESCE_BUDGET_BYTES,
+            single_coalesce_budget_bytes:
+                anet_common::consts::WS_DEFAULT_SINGLE_COALESCE_BUDGET_BYTES,
+            max_message_size: anet_common::consts::WS_DEFAULT_MAX_MESSAGE_SIZE,
+            read_buffer_size: anet_common::consts::WS_DEFAULT_READ_BUFFER_SIZE,
+            write_buffer_size: anet_common::consts::WS_DEFAULT_WRITE_BUFFER_SIZE,
+            max_write_buffer_size: anet_common::consts::WS_DEFAULT_MAX_WRITE_BUFFER_SIZE,
+            bind_max_retries: anet_common::consts::WS_DEFAULT_BIND_MAX_RETRIES,
+            bind_reject_max_retries: anet_common::consts::WS_DEFAULT_BIND_REJECT_MAX_RETRIES,
+            bind_retry_min_ms: anet_common::consts::WS_DEFAULT_BIND_RETRY_MIN_MS,
+            bind_retry_max_ms: anet_common::consts::WS_DEFAULT_BIND_RETRY_MAX_MS,
+            reconnect_timeout_secs: None,
+            reconnect_retry_min_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MIN_MS,
+            reconnect_retry_max_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MAX_MS,
+            abort_on_ip_change: true,
+        }
+    }
+}
+
+impl WebSocketConfig {
+    pub fn write_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.write_timeout_ms.max(100))
+    }
+
+    pub fn close_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.close_timeout_ms.max(100))
+    }
+
+    pub fn handshake_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.handshake_timeout_secs.max(1))
+    }
+
+    pub fn random_ping_interval(&self) -> std::time::Duration {
+        use rand::Rng;
+        let min = self.ping_interval_min_secs.max(1);
+        let max = self.ping_interval_max_secs.max(min);
+        std::time::Duration::from_secs(rand::rngs::OsRng.gen_range(min..=max))
+    }
+
+    pub fn random_bind_retry_delay(&self) -> std::time::Duration {
+        use rand::Rng;
+        let min = self.bind_retry_min_ms.max(50);
+        let max = self.bind_retry_max_ms.max(min);
+        std::time::Duration::from_millis(rand::rngs::OsRng.gen_range(min..=max))
+    }
+
+    pub fn random_reconnect_retry_delay(&self) -> std::time::Duration {
+        use rand::Rng;
+        let min = self.reconnect_retry_min_ms.max(50);
+        let max = self.reconnect_retry_max_ms.max(min);
+        std::time::Duration::from_millis(rand::rngs::OsRng.gen_range(min..=max))
+    }
+
+    pub fn effective_reconnect_timeout(&self, server_timeout_secs: u64) -> std::time::Duration {
+        let secs = self
+            .reconnect_timeout_secs
+            .unwrap_or_else(|| server_timeout_secs.max(10) * 3)
+            .max(1);
+        std::time::Duration::from_secs(secs)
+    }
+
+    pub fn effective_tx_queue_capacity(&self) -> usize {
+        self.tx_queue_capacity.max(16)
+    }
+
+    pub fn effective_downlink_queue_capacity(&self) -> usize {
+        self.downlink_queue_capacity.max(16)
+    }
+
+    pub fn effective_pool_coalesce_budget(&self) -> usize {
+        self.pool_coalesce_budget_bytes.max(1500)
+    }
+
+    pub fn effective_single_coalesce_budget(&self) -> usize {
+        self.single_coalesce_budget_bytes.max(1500)
+    }
+
+    pub fn effective_max_message_size(&self) -> usize {
+        self.max_message_size.max(4096)
+    }
+
+    pub fn effective_read_buffer_size(&self) -> usize {
+        self.read_buffer_size.max(4096)
+    }
+
+    pub fn effective_write_buffer_size(&self) -> usize {
+        self.write_buffer_size.max(4096)
+    }
+
+    pub fn effective_max_write_buffer_size(&self) -> usize {
+        self.max_write_buffer_size
+            .max(self.effective_write_buffer_size())
     }
 }
 
@@ -645,6 +1045,9 @@ pub struct CoreConfig {
 
     #[serde(default)]
     pub ahttp: AhttpConfig,
+
+    #[serde(default)]
+    pub websocket: WebSocketConfig,
 
     #[serde(default)]
     pub routing: RoutingConfig,
@@ -862,13 +1265,31 @@ mod tests {
         assert!(!eff2.verify_peer);
 
         let ws_with_query = ServerConfig {
-            dsn: "wss://node2.example.com/socket?fp=firefox&verify=1".to_string(),
+            dsn: "wss://node2.example.com/socket?pool=6&fp=firefox&verify=1&tls_frag=1&tfrag=12..24&tdelay=1..3".to_string(),
             ..Default::default()
         };
         assert_eq!(
             ws_with_query.websocket_url().unwrap(),
             "wss://node2.example.com/socket"
         );
+        assert_eq!(ws_with_query.websocket_pool_size(), 6);
+        let ws_default_pool = ServerConfig {
+            dsn: "wss://node2.example.com/socket".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(ws_default_pool.websocket_pool_size(), 4);
+        let ws_clamped_pool = ServerConfig {
+            dsn: "wss://node2.example.com/socket?mux=99".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(ws_clamped_pool.websocket_pool_size(), 8);
+        assert_eq!(ws_clamped_pool.websocket_url().unwrap(), "wss://node2.example.com/socket");
+        let eff_ws = ws_with_query.effective_tls_config(&cfg.stealth);
+        assert!(eff_ws.tls_frag.enabled);
+        assert_eq!(eff_ws.tls_frag.min_len, 12);
+        assert_eq!(eff_ws.tls_frag.max_len, 24);
+        assert_eq!(eff_ws.tls_frag.min_delay_ms, 1);
+        assert_eq!(eff_ws.tls_frag.max_delay_ms, 3);
     }
 
     #[test]
@@ -909,4 +1330,194 @@ mod tests {
         );
         anet_common::boring_tls::set_browser_profiles(Vec::new());
     }
+
+    #[test]
+    fn websocket_reassembly_config_defaults_and_overrides() {
+        use super::CoreConfig;
+        use std::time::Duration;
+
+        let default_toml = r#"
+            [[servers]]
+            name = "WS Node"
+            dsn = "wss://node.example.com/socket?pool=4"
+        "#;
+        let default_cfg: CoreConfig = toml::from_str(default_toml).unwrap();
+        assert_eq!(
+            default_cfg.websocket.reassembly_queue_max_size,
+            anet_common::consts::WS_REASSEMBLY_QUEUE_MAX_SIZE
+        );
+        assert_eq!(
+            default_cfg.websocket.reassembly_gap_timeout_ms,
+            anet_common::consts::WS_REASSEMBLY_GAP_TIMEOUT_MS
+        );
+        assert_eq!(
+            default_cfg.websocket.write_timeout(),
+            Duration::from_millis(anet_common::consts::WS_DEFAULT_WRITE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            default_cfg.websocket.close_timeout(),
+            Duration::from_millis(anet_common::consts::WS_DEFAULT_CLOSE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            default_cfg.websocket.handshake_timeout(),
+            Duration::from_secs(anet_common::consts::WS_DEFAULT_HANDSHAKE_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            default_cfg.websocket.bind_max_retries,
+            anet_common::consts::WS_DEFAULT_BIND_MAX_RETRIES
+        );
+        assert_eq!(
+            default_cfg.websocket.bind_reject_max_retries,
+            anet_common::consts::WS_DEFAULT_BIND_REJECT_MAX_RETRIES
+        );
+        assert_eq!(
+            default_cfg.websocket.effective_reconnect_timeout(8),
+            Duration::from_secs(30)
+        );
+        assert!(default_cfg.websocket.abort_on_ip_change);
+
+        let custom_toml = r#"
+            [websocket]
+            reassembly_queue_max_size = 8192
+            reassembly_gap_timeout_ms = 90
+            write_timeout_ms = 6000
+            close_timeout_ms = 1200
+            handshake_timeout_secs = 20
+            ping_interval_min_secs = 30
+            ping_interval_max_secs = 30
+            tx_queue_capacity = 1024
+            downlink_queue_capacity = 2048
+            pool_coalesce_budget_bytes = 32768
+            single_coalesce_budget_bytes = 98304
+            max_message_size = 524288
+            read_buffer_size = 262144
+            write_buffer_size = 262144
+            max_write_buffer_size = 1048576
+            bind_max_retries = 5
+            bind_reject_max_retries = 3
+            bind_retry_min_ms = 300
+            bind_retry_max_ms = 300
+            reconnect_timeout_secs = 45
+            reconnect_retry_min_ms = 250
+            reconnect_retry_max_ms = 250
+            abort_on_ip_change = false
+
+            [[servers]]
+            name = "WS Node"
+            dsn = "wss://node.example.com/socket?pool=4"
+        "#;
+        let custom_cfg: CoreConfig = toml::from_str(custom_toml).unwrap();
+        assert_eq!(custom_cfg.websocket.reassembly_queue_max_size, 8192);
+        assert_eq!(custom_cfg.websocket.reassembly_gap_timeout_ms, 90);
+        assert_eq!(custom_cfg.websocket.write_timeout(), Duration::from_millis(6000));
+        assert_eq!(custom_cfg.websocket.close_timeout(), Duration::from_millis(1200));
+        assert_eq!(custom_cfg.websocket.handshake_timeout(), Duration::from_secs(20));
+        assert_eq!(custom_cfg.websocket.random_ping_interval(), Duration::from_secs(30));
+        assert_eq!(custom_cfg.websocket.effective_tx_queue_capacity(), 1024);
+        assert_eq!(custom_cfg.websocket.effective_downlink_queue_capacity(), 2048);
+        assert_eq!(custom_cfg.websocket.effective_pool_coalesce_budget(), 32768);
+        assert_eq!(custom_cfg.websocket.effective_single_coalesce_budget(), 98304);
+        assert_eq!(custom_cfg.websocket.effective_max_message_size(), 524288);
+        assert_eq!(custom_cfg.websocket.effective_read_buffer_size(), 262144);
+        assert_eq!(custom_cfg.websocket.effective_write_buffer_size(), 262144);
+        assert_eq!(custom_cfg.websocket.effective_max_write_buffer_size(), 1048576);
+        assert_eq!(custom_cfg.websocket.bind_max_retries, 5);
+        assert_eq!(custom_cfg.websocket.bind_reject_max_retries, 3);
+        assert_eq!(custom_cfg.websocket.random_bind_retry_delay(), Duration::from_millis(300));
+        assert_eq!(custom_cfg.websocket.effective_reconnect_timeout(8), Duration::from_secs(45));
+        assert_eq!(custom_cfg.websocket.random_reconnect_retry_delay(), Duration::from_millis(250));
+        assert!(!custom_cfg.websocket.abort_on_ip_change);
+    }
+
+    #[test]
+    fn ahttp_config_defaults_and_overrides() {
+        use super::CoreConfig;
+        use std::time::Duration;
+
+        let default_cfg: CoreConfig = toml::from_str(
+            r#"
+            [[servers]]
+            name = "AHTTP Node"
+            dsn = "https://cdn.example.com/api/v2/telemetry"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_cfg.ahttp.max_idle_polls,
+            anet_common::consts::AHTTP_DEFAULT_MAX_IDLE_POLLS
+        );
+        assert_eq!(
+            default_cfg.ahttp.effective_reassembly_gap_timeout(),
+            Duration::from_millis(anet_common::consts::AHTTP_DEFAULT_REASSEMBLY_GAP_TIMEOUT_MS)
+        );
+        assert_eq!(
+            default_cfg.ahttp.effective_reconnect_timeout(10),
+            Duration::from_secs(30)
+        );
+        assert!(default_cfg.ahttp.abort_on_ip_change);
+        assert!(!default_cfg.ahttp.send_session_in_header);
+        assert_eq!(default_cfg.ahttp.session_id_header, "X-Session-Id");
+        assert_eq!(default_cfg.ahttp.effective_session_id_query_param(), "session_id");
+
+        let custom_cfg: CoreConfig = toml::from_str(
+            r#"
+            [ahttp]
+            reassembly_gap_timeout_ms = 90
+            tx_queue_capacity = 512
+            downlink_queue_capacity = 1024
+            micro_coalesce_us = 300
+            micro_coalesce_min_bytes = 512
+            max_idle_polls = 2
+            idle_poll_interval_ms = 40
+            idle_backoff_max_ms = 800
+            max_retries = 6
+            retry_base_ms = 150
+            retry_max_ms = 5000
+            max_consecutive_failures = 10
+            reconnect_timeout_secs = 45
+            reconnect_retry_min_ms = 200
+            reconnect_retry_max_ms = 200
+            abort_on_ip_change = false
+            send_session_in_header = true
+            session_id_header = "X-Client-Token"
+            session_id_query_param = "sid"
+
+            [[servers]]
+            name = "AHTTP Node"
+            dsn = "https://cdn.example.com/api/v2/telemetry"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_cfg.ahttp.effective_reassembly_gap_timeout(),
+            Duration::from_millis(90)
+        );
+        assert_eq!(custom_cfg.ahttp.effective_tx_queue_capacity(), 512);
+        assert_eq!(custom_cfg.ahttp.effective_downlink_queue_capacity(), 1024);
+        assert_eq!(
+            custom_cfg.ahttp.effective_micro_coalesce(),
+            Duration::from_micros(300)
+        );
+        assert_eq!(custom_cfg.ahttp.micro_coalesce_min_bytes, 512);
+        assert_eq!(custom_cfg.ahttp.max_idle_polls, 2);
+        assert_eq!(custom_cfg.ahttp.idle_poll_interval_ms, 40);
+        assert_eq!(custom_cfg.ahttp.idle_backoff_max_ms, 800);
+        assert_eq!(custom_cfg.ahttp.max_retries, 6);
+        assert_eq!(custom_cfg.ahttp.effective_retry_base_ms(), 150);
+        assert_eq!(custom_cfg.ahttp.effective_retry_max_ms(), 5000);
+        assert_eq!(custom_cfg.ahttp.max_consecutive_failures, 10);
+        assert_eq!(
+            custom_cfg.ahttp.effective_reconnect_timeout(10),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            custom_cfg.ahttp.random_reconnect_retry_delay(),
+            Duration::from_millis(200)
+        );
+        assert!(!custom_cfg.ahttp.abort_on_ip_change);
+        assert!(custom_cfg.ahttp.send_session_in_header);
+        assert_eq!(custom_cfg.ahttp.session_id_header, "X-Client-Token");
+        assert_eq!(custom_cfg.ahttp.effective_session_id_query_param(), "sid");
+    }
 }
+

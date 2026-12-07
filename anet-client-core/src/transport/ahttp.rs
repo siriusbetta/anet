@@ -1,60 +1,25 @@
 use super::{ClientTransport, ConnectionResult};
-use crate::auth::{AuthChannel, AuthHandler};
+use crate::auth::{AuthChannel, AuthDenyError, AuthHandler};
 use crate::config::{CoreConfig, ServerConfig};
+use anet_common::consts::{CLIENT_SEQUENCE_START, MAX_PACKET_SIZE, SERVER_SEQUENCE_START};
+use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
 use anet_common::http_help::BrowserProfile;
 use anet_common::reassembly::ReassemblyQueue;
-use anet_common::stream_framing::{frame_packet_into, read_next_packet};
+use anet_common::stream_framing::{frame_packet_into, read_next_packet, FrameReader};
+use anet_common::transport::{unwrap_packet_with_seq, wrap_packet_padded};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use log::{info, warn, debug};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use reqwest::{Client, Method, Url};
+use bytes::{Buf, Bytes, BytesMut};
+use log::{debug, info, warn};
+use rand::Rng;
+use reqwest::{Client, Method, StatusCode, Url};
 use std::net::SocketAddr;
-use tokio::sync::Mutex;
-use anet_common::transport::wrap_packet_padded;
-
-fn unwrap_packet_with_seq(cipher: &anet_common::encryption::Cipher, raw_packet: Bytes) -> Result<(u64, Bytes)> {
-    let mut buffer = raw_packet
-        .try_into_mut()
-        .map_err(|_| anyhow::anyhow!("Encrypted packet buffer is unexpectedly shared"))?;
-
-    if buffer.len() < 12 + 16 {
-        bail!("Packet too short");
-    }
-
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&buffer[..12]);
-
-    let payload_buffer = &mut buffer[12..];
-    cipher.decrypt_in_place(&nonce, payload_buffer)
-        .map_err(|e| anyhow::anyhow!("Decryption failed: {}", e))?;
-
-    let plaintext_len = payload_buffer.len() - 16;
-    let plaintext = &payload_buffer[..plaintext_len];
-
-    if plaintext.len() < 10 {
-        anyhow::bail!("Payload too short");
-    }
-
-    let seq = u64::from_be_bytes(plaintext[0..8].try_into().unwrap());
-    let data_len = u16::from_be_bytes([plaintext[8], plaintext[9]]) as usize;
-
-    if 10 + data_len > plaintext.len() {
-        anyhow::bail!("Malformed packet length");
-    }
-
-    let payload_start = 12 + 10;
-    let payload_end = payload_start + data_len;
-    buffer.truncate(payload_end);
-    let payload_bytes = buffer.freeze().slice(payload_start..payload_end);
-
-    Ok((seq, payload_bytes))
-}
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 
 struct AHttpAuthChannel {
     client: Client,
@@ -78,13 +43,14 @@ impl AuthChannel for AHttpAuthChannel {
         } else {
             format!("{}{}", self.base_url, self.auth_path)
         };
+        drop(is_auth);
 
         let req = self.client.post(&req_path).header("Accept", "*/*");
         let req = self
             .profile
             .apply_to_reqwest(req, Some(&self.origin), Some(&self.referer));
 
-        let resp = req.body(data.to_vec()).send().await?;
+        let resp = req.body(reqwest::Body::from(data)).send().await?;
 
         if !resp.status().is_success() {
             bail!("Server returned HTTP {}", resp.status());
@@ -116,16 +82,445 @@ impl AHttpTransport {
     }
 
     async fn resolve_host(&self, host: &str, port: u16) -> Result<SocketAddr> {
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
 
-        let addrs = tokio::net::lookup_host(format!("{}:{}", host, port)).await
-            .context(format!("Failed to resolve DNS for {}:{}", host, port))?;
+        let addrs = tokio::net::lookup_host(format!("{}:{}", clean_host, port))
+            .await
+            .context(format!("Failed to resolve DNS for {}:{}", clean_host, port))?;
 
         let addr = addrs.into_iter().next().context("No IP addresses found")?;
         Ok(addr)
     }
+}
+
+struct AhttpSessionState {
+    gen_id: u64,
+    session_id: String,
+    cipher: Arc<Cipher>,
+    nonce_prefix: [u8; 4],
+    tx_sequence: Arc<AtomicU64>,
+}
+
+struct AhttpReauthContext {
+    config: CoreConfig,
+    server: ServerConfig,
+    profile: BrowserProfile,
+    client_pool: Arc<Vec<Client>>,
+    base_url: String,
+    origin: String,
+    referer: String,
+    expected_ip: String,
+    expected_gateway: String,
+}
+
+fn current_rel_ms(origin: Instant) -> u64 {
+    origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn schedule_pool_backoff(origin: Instant, gate: &AtomicU64, delay: Duration) {
+    let target = current_rel_ms(origin).saturating_add(delay.as_millis() as u64);
+    gate.fetch_max(target, Ordering::AcqRel);
+}
+
+async fn wait_pool_backoff(
+    origin: Instant,
+    gate: &AtomicU64,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stop_rx.borrow() {
+            return false;
+        }
+        let now = current_rel_ms(origin);
+        let until = gate.load(Ordering::Acquire);
+        if until <= now {
+            return true;
+        }
+        let wait = Duration::from_millis(until - now);
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => return false,
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap, max_ms: u64) -> Option<Duration> {
+    let val = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = val.parse::<u64>() {
+        let ceiling = max_ms.max(100);
+        let ms = secs.saturating_mul(1000).clamp(100, ceiling);
+        return Some(Duration::from_millis(ms));
+    }
+    None
+}
+
+fn compute_retry_delay(attempt: u32, base_ms: u64, max_ms: u64) -> Duration {
+    let shift = attempt.min(10);
+    let exp = base_ms.saturating_mul(1u64 << shift).min(max_ms.max(base_ms));
+    let min = (exp / 2).max(10);
+    let jitter_ms = rand::rngs::OsRng.gen_range(min..=exp.max(min));
+    Duration::from_millis(jitter_ms)
+}
+
+/// Собирает URL запроса к `/traffic` с `session_id` (если он идёт в query) и опциональным `poll=1`.
+fn build_traffic_url(
+    base_traffic_url: &str,
+    session_id: &str,
+    send_in_header: bool,
+    query_param: &str,
+    buffered_poll: bool,
+) -> String {
+    let mut query_parts: Vec<String> = Vec::with_capacity(2);
+    if !send_in_header {
+        query_parts.push(format!("{query_param}={session_id}"));
+    }
+    if buffered_poll {
+        query_parts.push("poll=1".to_string());
+    }
+    if query_parts.is_empty() {
+        base_traffic_url.to_string()
+    } else {
+        format!("{base_traffic_url}?{}", query_parts.join("&"))
+    }
+}
+
+/// Синхронно извлекает все полностью дошедшие ASTP-фреймы `[u16 len][encrypted]` из потокового буфера.
+/// Неполный хвост остаётся в `buf` до следующего чанка `resp.chunk().await`.
+fn decode_ready_stream_frames(
+    buf: &mut BytesMut,
+    cipher: &Cipher,
+) -> (
+    Vec<(u64, Bytes)>,
+    usize,
+    Option<anyhow::Error>,
+    Option<anyhow::Error>,
+) {
+    let mut unpacked = Vec::new();
+    let mut bad_packets = 0usize;
+    let mut first_unwrap_err: Option<anyhow::Error> = None;
+    let mut framing_err: Option<anyhow::Error> = None;
+
+    loop {
+        if buf.len() < 2 {
+            break;
+        }
+        let frame_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        if frame_len == 0 {
+            buf.advance(2);
+            continue;
+        }
+        if frame_len > MAX_PACKET_SIZE {
+            framing_err = Some(anyhow::anyhow!(
+                "Oversized downlink frame length {} > MAX_PACKET_SIZE ({})",
+                frame_len,
+                MAX_PACKET_SIZE
+            ));
+            buf.clear();
+            break;
+        }
+        if buf.len() < 2 + frame_len {
+            break;
+        }
+
+        buf.advance(2);
+        let encrypted = buf.split_to(frame_len);
+        match unwrap_packet_with_seq(cipher, &encrypted) {
+            Ok((seq, decrypted)) => unpacked.push((seq, decrypted)),
+            Err(e) => {
+                bad_packets += 1;
+                if first_unwrap_err.is_none() {
+                    first_unwrap_err = Some(e);
+                }
+            }
+        }
+    }
+
+    (unpacked, bad_packets, first_unwrap_err, framing_err)
+}
+
+async fn authenticate_http_session(
+    client: &Client,
+    base_url: &str,
+    origin: &str,
+    referer: &str,
+    profile: &BrowserProfile,
+    config: &CoreConfig,
+    server: &ServerConfig,
+    resume_session_id: Option<String>,
+) -> Result<(anet_common::protocol::AuthResponse, [u8; 32])> {
+    let auth_channel = AHttpAuthChannel {
+        client: client.clone(),
+        base_url: base_url.to_string(),
+        origin: origin.to_string(),
+        referer: referer.to_string(),
+        profile: profile.clone(),
+        is_auth_phase: Mutex::new(false),
+        pending_response: Mutex::new(None),
+        handshake_path: config.ahttp.handshake_path.clone(),
+        auth_path: config.ahttp.auth_path.clone(),
+    };
+    let auth = AuthHandler::new_with_resume(
+        config,
+        server.server_pub_key.as_deref(),
+        resume_session_id,
+    )?;
+    auth.authenticate_once(&auth_channel).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_reconnect_ahttp(
+    expected_failed_gen: u64,
+    state_tx: &watch::Sender<Arc<AhttpSessionState>>,
+    reauth_lock: &Mutex<()>,
+    reauth_ctx: &AhttpReauthContext,
+    health_pause: &AtomicBool,
+    global_stop_tx: &watch::Sender<bool>,
+    global_stop_rx: &mut watch::Receiver<bool>,
+    downlink_tx: &mpsc::Sender<(u64, Vec<(u64, Bytes)>)>,
+    consecutive_failures: &AtomicU32,
+) -> bool {
+    let _guard = tokio::select! {
+        biased;
+        _ = global_stop_rx.changed() => return false,
+        g = reauth_lock.lock() => g,
+    };
+
+    if *global_stop_rx.borrow() {
+        return false;
+    }
+
+    let current = state_tx.borrow().clone();
+    if current.gen_id != expected_failed_gen {
+        // Другой воркер уже обновил сессию
+        return true;
+    }
+
+    health_pause.store(true, Ordering::Release);
+    let ahttp_cfg = &reauth_ctx.config.ahttp;
+    let deadline = Instant::now() + ahttp_cfg.effective_reconnect_timeout(reauth_ctx.server.timeout_secs);
+    let attempt_timeout = Duration::from_secs((ahttp_cfg.timeout_secs.max(5) * 2).min(30));
+    let mut attempt: usize = 0;
+
+    while Instant::now() < deadline {
+        if *global_stop_rx.borrow() {
+            health_pause.store(false, Ordering::Release);
+            return false;
+        }
+
+        let client = &reauth_ctx.client_pool[attempt % reauth_ctx.client_pool.len()];
+        attempt = attempt.wrapping_add(1);
+
+        let res = tokio::select! {
+            biased;
+            _ = global_stop_rx.changed() => {
+                health_pause.store(false, Ordering::Release);
+                return false;
+            }
+            r = tokio::time::timeout(
+                attempt_timeout,
+                authenticate_http_session(
+                    client,
+                    &reauth_ctx.base_url,
+                    &reauth_ctx.origin,
+                    &reauth_ctx.referer,
+                    &reauth_ctx.profile,
+                    &reauth_ctx.config,
+                    &reauth_ctx.server,
+                    Some(current.session_id.clone()),
+                ),
+            ) => r,
+        };
+
+        match res {
+            Ok(Ok((new_resp, new_key))) => {
+                if ahttp_cfg.abort_on_ip_change
+                    && (new_resp.ip != reauth_ctx.expected_ip
+                        || new_resp.gateway != reauth_ctx.expected_gateway)
+                {
+                    warn!(
+                        "[AHTTP] Reconnected session received new tunnel address ({} != {} / {} != {}); stopping transport so core reconfigures TUN",
+                        new_resp.ip,
+                        reauth_ctx.expected_ip,
+                        new_resp.gateway,
+                        reauth_ctx.expected_gateway
+                    );
+                    health_pause.store(false, Ordering::Release);
+                    let _ = global_stop_tx.send(true);
+                    return false;
+                }
+
+                let new_nonce: [u8; 4] = match new_resp.nonce_prefix.as_slice().try_into() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        warn!("[AHTTP] Invalid nonce_prefix length during session reconnect");
+                        health_pause.store(false, Ordering::Release);
+                        let _ = global_stop_tx.send(true);
+                        return false;
+                    }
+                };
+
+                let next_gen = current.gen_id + 1;
+                let next_state = Arc::new(AhttpSessionState {
+                    gen_id: next_gen,
+                    session_id: new_resp.session_id,
+                    cipher: Arc::new(Cipher::new(&new_key)),
+                    nonce_prefix: new_nonce,
+                    tx_sequence: Arc::new(AtomicU64::new(CLIENT_SEQUENCE_START)),
+                });
+                info!(
+                    "[AHTTP] Session resumed/reconnected cleanly (gen {} -> {}, session {})",
+                    current.gen_id, next_gen, next_state.session_id
+                );
+                consecutive_failures.store(0, Ordering::Release);
+                let _ = state_tx.send(next_state);
+                let _ = downlink_tx.send((next_gen, Vec::new())).await;
+                health_pause.store(false, Ordering::Release);
+                return true;
+            }
+            Ok(Err(e)) => {
+                if e.downcast_ref::<AuthDenyError>().is_some() {
+                    warn!("[AHTTP] Server denied session reconnect: {e:#}");
+                    health_pause.store(false, Ordering::Release);
+                    let _ = global_stop_tx.send(true);
+                    return false;
+                }
+                warn!("[AHTTP] Session reconnect attempt failed: {e:#}");
+            }
+            Err(_) => {
+                warn!("[AHTTP] Session reconnect attempt timed out");
+            }
+        }
+
+        let delay = ahttp_cfg.random_reconnect_retry_delay();
+        tokio::select! {
+            biased;
+            _ = global_stop_rx.changed() => {
+                health_pause.store(false, Ordering::Release);
+                return false;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+
+    warn!("[AHTTP] Session reconnect exhausted timeout; closing transport");
+    health_pause.store(false, Ordering::Release);
+    let _ = global_stop_tx.send(true);
+    false
+}
+
+fn apply_downlink_batch(
+    gid: u64,
+    batch: Vec<(u64, Bytes)>,
+    current_gen_id: &mut u64,
+    reassembler: &mut ReassemblyQueue,
+    downlink_buf: &mut BytesMut,
+) {
+    if gid < *current_gen_id {
+        return;
+    }
+    if gid > *current_gen_id {
+        reassembler.reset(SERVER_SEQUENCE_START);
+        *current_gen_id = gid;
+    }
+    if batch.is_empty() {
+        return;
+    }
+    for pkt in reassembler.insert_batch(batch) {
+        // Пустые кадры (0 байт) — служебные keepalive потокового GET; в TUN их не отдаём.
+        if !pkt.is_empty() {
+            frame_packet_into(downlink_buf, &pkt);
+        }
+    }
+}
+
+async fn run_downlink_sink(
+    mut tunnel_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    mut downlink_rx: mpsc::Receiver<(u64, Vec<(u64, Bytes)>)>,
+    global_stop_tx: watch::Sender<bool>,
+    mut global_stop_rx: watch::Receiver<bool>,
+    ahttp_cfg: crate::config::AhttpConfig,
+) {
+    let mut reassembler = ReassemblyQueue::with_config(
+        ahttp_cfg.reassembly_queue_max_size.max(1),
+        SERVER_SEQUENCE_START,
+        ahttp_cfg.effective_reassembly_gap_timeout(),
+    );
+    let coalesce_budget = ahttp_cfg.coalesce_budget_bytes.max(4096);
+    let mut current_gen_id: u64 = 1;
+    let mut downlink_buf = BytesMut::with_capacity(coalesce_budget + 2048);
+
+    loop {
+        if *global_stop_rx.borrow() {
+            break;
+        }
+
+        let gap_wait = reassembler.gap_remaining();
+        let sleep_fut = async {
+            match gap_wait {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = global_stop_rx.changed() => break,
+            _ = sleep_fut, if gap_wait.is_some() => {
+                for pkt in reassembler.flush_expired() {
+                    if !pkt.is_empty() {
+                        frame_packet_into(&mut downlink_buf, &pkt);
+                    }
+                }
+            }
+            maybe_item = downlink_rx.recv() => {
+                let Some((gid, batch)) = maybe_item else {
+                    break;
+                };
+                apply_downlink_batch(
+                    gid,
+                    batch,
+                    &mut current_gen_id,
+                    &mut reassembler,
+                    &mut downlink_buf,
+                );
+                while downlink_buf.len() < coalesce_budget {
+                    match downlink_rx.try_recv() {
+                        Ok((next_gid, next_batch)) => {
+                            apply_downlink_batch(
+                                next_gid,
+                                next_batch,
+                                &mut current_gen_id,
+                                &mut reassembler,
+                                &mut downlink_buf,
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        if !downlink_buf.is_empty() {
+            let to_write = downlink_buf.split().freeze();
+            downlink_buf.reserve(coalesce_budget + 2048);
+            if let Err(e) = tunnel_write.write_all(&to_write).await {
+                if !*global_stop_rx.borrow() {
+                    let e = anyhow::Error::from(e);
+                    warn!(
+                        "[AHTTP Client] Tunnel stream closed ({e:#}), discarding remaining packets."
+                    );
+                }
+                let _ = global_stop_tx.send(true);
+                break;
+            }
+        }
+    }
+
+    let _ = tunnel_write.shutdown().await;
 }
 
 #[async_trait]
@@ -137,40 +532,81 @@ impl ClientTransport for AHttpTransport {
         let dsn_url = Url::parse(&self.server.dsn)?;
         let scheme = dsn_url.scheme();
         let target_host = dsn_url.host_str().context("No host in DSN")?.to_string();
-        let port = dsn_url.port_or_known_default().unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let mut base_url = format!("{}://{}{}", scheme, target_host, dsn_url.path());
+        let port = dsn_url
+            .port_or_known_default()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let authority = match dsn_url.port() {
+            Some(p) => format!("{target_host}:{p}"),
+            None => target_host.clone(),
+        };
+        let mut base_url = format!("{}://{}{}", scheme, authority, dsn_url.path());
 
         if base_url.ends_with('/') {
             base_url.pop();
         }
 
+        // Разбор query-флагов из DSN узла:
+        //   ?method=POST|PUT  — HTTP-метод для Uplink-запросов
+        //   ?cdn=1            — режим жёстких CDN (48 КБ батч, окна 48 КБ, poll вместо chunked stream)
+        //   ?stream=0|1       — принудительное вкл/выкл потокового GET /traffic
+        //   ?poll=1|0         — алиас для ?stream=0|1 (буферизованный long-poll)
+        //   ?budget=BYTES     — переопределение coalesce-бюджета аплинка
+        //   ?pool=N           — число TCP/TLS соединений для Uplink-пула
         let mut uplink_method_str = "POST".to_string();
         let mut dsn_cdn_mode = false;
+        let mut dsn_stream_override: Option<bool> = None;
         let mut dsn_budget_override: Option<usize> = None;
         let mut dsn_pool_override: Option<usize> = None;
         for (k, v) in dsn_url.query_pairs() {
+            let val_lower = v.trim().to_ascii_lowercase();
+            let truthy = !matches!(val_lower.as_str(), "0" | "false" | "no" | "off");
             match k.as_ref() {
                 "method" => uplink_method_str = v.into_owned(),
-                "cdn" => dsn_cdn_mode = matches!(v.as_ref(), "1" | "true" | "yes"),
+                "cdn" => dsn_cdn_mode = truthy,
+                "stream" => dsn_stream_override = Some(truthy),
+                "poll" => dsn_stream_override = Some(!truthy),
                 "budget" => dsn_budget_override = v.parse::<usize>().ok(),
                 "pool" => dsn_pool_override = v.parse::<usize>().ok(),
                 _ => {}
             }
         }
-        let uplink_method = Method::from_bytes(uplink_method_str.as_bytes()).unwrap_or(Method::POST);
+        let uplink_method =
+            Method::from_bytes(uplink_method_str.as_bytes()).unwrap_or(Method::POST);
+        let use_streaming_downlink = dsn_stream_override.unwrap_or_else(|| {
+            if dsn_cdn_mode {
+                false
+            } else {
+                self.config.ahttp.stream_downlink
+            }
+        });
 
         let resolved_addr = self.resolve_host(&target_host, port).await?;
-        info!("[AHTTP] Initializing XHTTP engine to {} (Pinned IP: {})", base_url, resolved_addr);
+        info!(
+            "[AHTTP] Initializing Split UP/DOWN XHTTP engine to {} (Pinned IP: {}, Mode: {})",
+            base_url,
+            resolved_addr,
+            if use_streaming_downlink {
+                "Chunked-Stream"
+            } else {
+                "Buffered-Poll"
+            }
+        );
 
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
-        let build_http_client = || -> Result<Client> {
+        let build_http_client = |total_timeout: Option<Duration>| -> Result<Client> {
             let mut builder = profile.build_reqwest_builder(cookie_jar.clone())?;
-            builder = builder.resolve(&target_host, resolved_addr)
+            builder = builder
+                .resolve(&target_host, resolved_addr)
                 .pool_max_idle_per_host(self.config.ahttp.pool_max_idle_per_host.max(2))
-                .pool_idle_timeout(Some(Duration::from_secs(self.config.ahttp.pool_idle_timeout_secs)))
+                .pool_idle_timeout(Some(Duration::from_secs(
+                    self.config.ahttp.pool_idle_timeout_secs,
+                )))
                 .tcp_nodelay(self.config.ahttp.tcp_nodelay)
-                .timeout(Duration::from_secs(self.config.ahttp.timeout_secs))
                 .http2_adaptive_window(self.config.ahttp.http2_adaptive_window);
+
+            if let Some(t) = total_timeout {
+                builder = builder.timeout(t);
+            }
 
             if !self.config.ahttp.http2_adaptive_window {
                 let stream_win = self
@@ -214,351 +650,964 @@ impl ClientTransport for AHttpTransport {
                     builder = builder.http2_keep_alive_timeout(Duration::from_secs(ka_timeout));
                 }
 
-                builder = builder.http2_keep_alive_while_idle(self.config.ahttp.http2_keep_alive_while_idle);
+                builder = builder
+                    .http2_keep_alive_while_idle(self.config.ahttp.http2_keep_alive_while_idle);
             }
 
-            builder.build().map_err(|e| anyhow::anyhow!("Cannot build a HTTP client: {}", e))
+            builder
+                .build()
+                .map_err(|e| anyhow::anyhow!("Cannot build HTTP client: {}", e))
         };
 
-        // Компактный Round-Robin пул из постоянных HTTP/2 клиентов:
-        // Все соединения равномерно прокачиваются фоновыми poll-запросами (не остывают и не теряют cwnd),
-        // а внутри каждого соединения запросы мультиплексируются по HTTP/2 потокам.
         let configured_pool = dsn_pool_override
             .or(self.config.ahttp.tcp_pool_size)
-            .unwrap_or(4);
+            .unwrap_or(1);
+        let max_concurrency = self.config.ahttp.concurrency.max(1);
         let pool_size = if configured_pool == 0 {
-            self.config.ahttp.concurrency.clamp(1, 4)
+            max_concurrency.clamp(1, 4)
         } else {
-            configured_pool.clamp(1, self.config.ahttp.concurrency.max(1))
+            configured_pool.clamp(1, max_concurrency)
         };
+
+        // 1. Пул HTTP-клиентов для Uplink POST + Auth (с коротким общим total timeout на запрос).
+        let uplink_req_timeout = Duration::from_secs(self.config.ahttp.timeout_secs.max(1));
         let mut client_pool_vec = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            client_pool_vec.push(build_http_client()?);
+            client_pool_vec.push(build_http_client(Some(uplink_req_timeout))?);
         }
         let primary_http_client = client_pool_vec[0].clone();
         let client_pool = Arc::new(client_pool_vec);
 
-        let origin = format!("{}://{}", scheme, target_host);
+        // 2. Выделенный HTTP-клиент для Downlink GET БЕЗ ClientBuilder::timeout(),
+        //    поскольку reqwest::TotalTimeoutBody прибивает долгий потоковый ответ через timeout_secs!
+        //    Таймауты заголовков и каждого чанка задаются отдельно через tokio::time::timeout.
+        let downlink_client = build_http_client(None)?;
+
+        let origin = format!("{}://{}", scheme, authority);
         let referer = format!("{}/", base_url);
 
-        let auth_channel = AHttpAuthChannel {
-            client: primary_http_client.clone(),
-            base_url: base_url.clone(),
-            origin: origin.clone(),
-            referer: referer.clone(),
-            profile: profile.clone(),
-            is_auth_phase: Mutex::new(false),
-            pending_response: Mutex::new(None),
-            handshake_path: self.config.ahttp.handshake_path.clone(),
-            auth_path: self.config.ahttp.auth_path.clone(),
-        };
+        let (auth_response, shared_key) = authenticate_http_session(
+            &primary_http_client,
+            &base_url,
+            &origin,
+            &referer,
+            &profile,
+            &self.config,
+            &self.server,
+            None,
+        )
+        .await?;
 
-        let auth = AuthHandler::new(&self.config, self.server.server_pub_key.as_deref())?;
-        let (auth_response, shared_key) = auth.authenticate_once(&auth_channel).await?;
+        let nonce_prefix: [u8; 4] = auth_response
+            .nonce_prefix
+            .as_slice()
+            .try_into()
+            .context("Invalid nonce_prefix length in AHTTP AuthResponse")?;
+        let initial_state = Arc::new(AhttpSessionState {
+            gen_id: 1,
+            session_id: auth_response.session_id.clone(),
+            cipher: Arc::new(Cipher::new(&shared_key)),
+            nonce_prefix,
+            tx_sequence: Arc::new(AtomicU64::new(CLIENT_SEQUENCE_START)),
+        });
 
-        let session_id = auth_response.session_id.clone();
-        let cipher = Arc::new(anet_common::encryption::Cipher::new(&shared_key));
-        let nonce_prefix: [u8; 4] = auth_response.nonce_prefix.as_slice().try_into()?;
-        let sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let expected_ip = auth_response.ip.clone();
+        let expected_gateway = auth_response.gateway.clone();
         let health_pause = Arc::new(AtomicBool::new(false));
+        let (global_stop_tx, global_stop_rx) = watch::channel(false);
+        let (state_tx_raw, _state_rx_unused) = watch::channel(initial_state);
+        let state_tx = Arc::new(state_tx_raw);
 
-        // Умеренный размер буферов (512 КБ duplex + 128 пакетов канал) предотвращает
-        // 15-мегабайтный Bufferbloat и скачки пинга до 500+ мс при активной выгрузке (Upload).
+        // Умеренный размер буферов (512 КБ duplex + конфигурируемый канал) защищает от Bufferbloat
         let (client_stream, internal_router) = tokio::io::duplex(512 * 1024);
         let (mut tunnel_read, tunnel_write) = tokio::io::split(internal_router);
-        let (tunnel_packet_tx, mut tunnel_packet_rx) = tokio::sync::mpsc::channel::<Bytes>(128);
+        let (tunnel_packet_tx, mut tunnel_packet_rx) =
+            mpsc::channel::<Bytes>(self.config.ahttp.effective_tx_queue_capacity());
+        let (downlink_tx, downlink_rx) =
+            mpsc::channel::<(u64, Vec<(u64, Bytes)>)>(self.config.ahttp.effective_downlink_queue_capacity());
 
+        let reader_stop_tx = global_stop_tx.clone();
         let tunnel_reader_task = tokio::spawn(async move {
-            let mut frame_reader = anet_common::stream_framing::FrameReader::new();
-            while let Ok(Some(packet)) = frame_reader.read_next_packet(&mut tunnel_read).await {
-                if tunnel_packet_tx.send(packet).await.is_err() { break; }
+            let mut frame_reader = FrameReader::new();
+            loop {
+                match frame_reader.read_next_packet(&mut tunnel_read).await {
+                    Ok(Some(packet)) => {
+                        if tunnel_packet_tx.send(packet).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let e = anyhow::Error::from(e);
+                        warn!("[AHTTP Client] Tunnel reader error: {e:#}");
+                        break;
+                    }
+                }
             }
+            let _ = reader_stop_tx.send(true);
         });
         let tunnel_reader_abort = tunnel_reader_task.abort_handle();
+
+        let downlink_sink_task = tokio::spawn(run_downlink_sink(
+            tunnel_write,
+            downlink_rx,
+            global_stop_tx.clone(),
+            global_stop_rx.clone(),
+            self.config.ahttp.clone(),
+        ));
+        let downlink_sink_abort = downlink_sink_task.abort_handle();
 
         let padding_step = self.config.stealth.padding_step;
         let config_ahttp = self.config.ahttp.clone();
 
-        let origin_ul = origin;
-        let referer_ul = referer;
-        let profile_ul = profile.clone();
-        let cipher_ul = cipher.clone();
+        let reauth_ctx = Arc::new(AhttpReauthContext {
+            config: self.config.clone(),
+            server: self.server.clone(),
+            profile: profile.clone(),
+            client_pool: client_pool.clone(),
+            base_url: base_url.clone(),
+            origin: origin.clone(),
+            referer: referer.clone(),
+            expected_ip,
+            expected_gateway,
+        });
+        let reauth_lock = Arc::new(Mutex::new(()));
 
-        let rx_reassembler = Arc::new(Mutex::new(ReassemblyQueue::new(config_ahttp.reassembly_queue_max_size)));
-        let concurrency_semaphore = Arc::new(tokio::sync::Semaphore::new(config_ahttp.concurrency));
+        let concurrency_semaphore = Arc::new(Semaphore::new(max_concurrency));
         let concurrency_sem_shutdown = concurrency_semaphore.clone();
-        let tunnel_write_mutex = Arc::new(Mutex::new(tunnel_write));
-        let downlink_notify = Arc::new(tokio::sync::Notify::new());
-        let downlink_credits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let consecutive_failures = Arc::new(AtomicU32::new(0));
+        let pool_start = Instant::now();
+        let pool_backoff_ms = Arc::new(AtomicU64::new(0));
+
         let inflight_aborts: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
-        let inflight_aborts_loop = inflight_aborts.clone();
+        let traffic_base_url = format!("{}{}", base_url, config_ahttp.traffic_path);
 
-        let traffic_loop_task = tokio::spawn(async move {
-            // Приоритет бюджета Uplink-батча: ?budget=... в DSN -> ?cdn=1 (49152 B) -> uplink_coalesce_budget_bytes -> coalesce_budget_bytes
-            let uplink_budget_bytes = dsn_budget_override
-                .or(if dsn_cdn_mode { Some(49152) } else { None })
-                .or(config_ahttp.uplink_coalesce_budget_bytes)
-                .unwrap_or(config_ahttp.coalesce_budget_bytes)
-                .max(2048);
-            info!(
-                "[AHTTP Client] Started Stateless Packet-Exchange Loop (Method: {}, TCP Pool: {}, Concurrency: {}, Uplink Budget: {} B)",
-                uplink_method_str, pool_size, config_ahttp.concurrency, uplink_budget_bytes
-            );
-            let traffic_url = format!("{}{}?session_id={}", base_url, config_ahttp.traffic_path, session_id);
+        let uplink_budget_bytes = dsn_budget_override
+            .or(if dsn_cdn_mode { Some(49152) } else { None })
+            .or(config_ahttp.uplink_coalesce_budget_bytes)
+            .unwrap_or(config_ahttp.coalesce_budget_bytes)
+            .max(2048);
+
+        info!(
+            "[AHTTP Client] Started Split UP/DOWN Tasks (Uplink Method: {}, Downlink: {}, TCP Pool: {}, Concurrency: {}, Uplink Budget: {} B)",
+            uplink_method_str,
+            if use_streaming_downlink { "GET Chunked Stream" } else { "GET Buffered Poll" },
+            pool_size,
+            max_concurrency,
+            uplink_budget_bytes,
+        );
+
+        // =====================================================================
+        // ЗАДАЧА 1 (UPLINK): TUN -> Батчер -> fire-and-forget POST /traffic
+        // Независима от приёма Downlink, никогда не ждёт idle/poll таймаутов.
+        // =====================================================================
+        let ul_stop_tx = global_stop_tx.clone();
+        let mut ul_stop_rx = global_stop_rx.clone();
+        let mut ul_state_rx = state_tx.subscribe();
+        let ul_state_tx = state_tx.clone();
+        let ul_health_pause = health_pause.clone();
+        let ul_pool_backoff = pool_backoff_ms.clone();
+        let ul_sem = concurrency_semaphore.clone();
+        let ul_client_pool = client_pool.clone();
+        let ul_profile = profile.clone();
+        let ul_origin = origin.clone();
+        let ul_referer = referer.clone();
+        let ul_reauth_lock = reauth_lock.clone();
+        let ul_reauth_ctx = reauth_ctx.clone();
+        let ul_downlink_tx = downlink_tx.clone();
+        let ul_failures = consecutive_failures.clone();
+        let ul_inflight = inflight_aborts.clone();
+        let ul_cfg = config_ahttp.clone();
+        let ul_base_url = traffic_base_url.clone();
+
+        let uplink_task = tokio::spawn(async move {
             let mut batch_buf = BytesMut::with_capacity(uplink_budget_bytes + 2048);
-            let poll_timeout = Duration::from_millis(config_ahttp.poll_timeout_ms);
-            let micro_coalesce = Duration::from_micros(500);
+            let micro_coalesce = ul_cfg.effective_micro_coalesce();
+            let micro_coalesce_min = ul_cfg.micro_coalesce_min_bytes;
+            let body_read_timeout = Duration::from_secs(ul_cfg.timeout_secs.max(1));
             let mut rr_counter: usize = 0;
 
             loop {
-                let has_poll_credit = downlink_credits.load(Ordering::Acquire) > 0
-                    && concurrency_semaphore.available_permits() > 0;
+                if *ul_stop_rx.borrow() {
+                    break;
+                }
 
-                // 1. Ждем первый пакет, сигнал активного Downlink (self-clocking) ИЛИ таймаут пуллинга
-                let (first_packet_opt, is_poll_wakeup) = if has_poll_credit {
-                    #[allow(deprecated)]
-                    let _ = downlink_credits.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                        Some(c.saturating_sub(1))
-                    });
-                    (tunnel_packet_rx.try_recv().ok(), true)
-                } else {
+                if ul_health_pause.load(Ordering::Acquire) {
                     tokio::select! {
-                        pkt = tunnel_packet_rx.recv() => {
-                            match pkt {
-                                Some(p) => (Some(p), false),
-                                None => break, // Канал закрыт
+                        biased;
+                        _ = ul_stop_rx.changed() => break,
+                        res = ul_state_rx.changed() => {
+                            if res.is_err() {
+                                break;
                             }
                         }
-                        _ = downlink_notify.notified() => {
-                            #[allow(deprecated)]
-                            let _ = downlink_credits.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                                Some(c.saturating_sub(1))
-                            });
-                            (tunnel_packet_rx.try_recv().ok(), true)
-                        }
-                        _ = tokio::time::sleep(poll_timeout) => (None, true),
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
+                }
+
+                if !wait_pool_backoff(pool_start, &ul_pool_backoff, &mut ul_stop_rx).await {
+                    break;
+                }
+
+                // Ждём первый пакет из TUN (никаких таймеров idle-опроса в Uplink!)
+                let first_packet = tokio::select! {
+                    biased;
+                    _ = ul_stop_rx.changed() => break,
+                    pkt = tunnel_packet_rx.recv() => match pkt {
+                        Some(p) => p,
+                        None => break,
                     }
                 };
 
-                // 2. Если это холостой poll-таймаут, а свободных слотов concurrency нет —
-                // не блокируемся в очереди за пермитом ради пустого запроса.
-                let permit = if first_packet_opt.is_none() {
-                    match concurrency_semaphore.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    }
-                } else {
-                    // Для реального трафика захватываем пермит ДО выгребания очереди!
-                    match concurrency_semaphore.clone().acquire_owned().await {
-                        Ok(p) => p,
+                // Ограничиваем параллельность Uplink через семафор до шифрования/выдачи seq,
+                // чтобы не растить разрыв sequence во время перегрузки.
+                let permit = match ul_sem.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+
+                let cur_state = ul_state_tx.borrow().clone();
+                let mut tx_pkts_count = 0usize;
+
+                let seq = cur_state.tx_sequence.fetch_add(1, Ordering::Relaxed);
+                if let Ok(encrypted) = wrap_packet_padded(
+                    &cur_state.cipher,
+                    &cur_state.nonce_prefix,
+                    seq,
+                    first_packet,
+                    padding_step,
+                ) {
+                    frame_packet_into(&mut batch_buf, &encrypted);
+                    tx_pkts_count += 1;
+                }
+
+                while batch_buf.len() + 1600 <= uplink_budget_bytes {
+                    match tunnel_packet_rx.try_recv() {
+                        Ok(p) => {
+                            let seq = cur_state.tx_sequence.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(enc) = wrap_packet_padded(
+                                &cur_state.cipher,
+                                &cur_state.nonce_prefix,
+                                seq,
+                                p,
+                                padding_step,
+                            ) {
+                                frame_packet_into(&mut batch_buf, &enc);
+                                tx_pkts_count += 1;
+                            }
+                        }
                         Err(_) => break,
                     }
-                };
+                }
 
-                let mut tx_pkts_count = 0;
-
-                let first_pkt = match first_packet_opt {
-                    Some(p) => Some(p),
-                    None => tunnel_packet_rx.try_recv().ok(),
-                };
-
-                if let Some(packet) = first_pkt {
-                    let seq = sequence.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(encrypted) = wrap_packet_padded(&cipher_ul, &nonce_prefix, seq, packet, padding_step) {
-                        frame_packet_into(&mut batch_buf, &encrypted);
-                        tx_pkts_count += 1;
-                    }
-
-                    // Выгребаем все уже накопившиеся в канале пакеты, не превышая 48 КБ
+                // Опциональная микро-коалесценция для средних пачек (поднимает плотность HTTP/2 DATA фреймов)
+                if !micro_coalesce.is_zero()
+                    && batch_buf.len() >= micro_coalesce_min
+                    && batch_buf.len() < uplink_budget_bytes / 2
+                {
+                    let deadline = tokio::time::Instant::now() + micro_coalesce;
                     while batch_buf.len() + 1600 <= uplink_budget_bytes {
-                        match tunnel_packet_rx.try_recv() {
-                            Ok(p) => {
-                                let seq = sequence.fetch_add(1, Ordering::Relaxed);
-                                if let Ok(enc) = wrap_packet_padded(&cipher_ul, &nonce_prefix, seq, p, padding_step) {
+                        match tokio::time::timeout_at(deadline, tunnel_packet_rx.recv()).await {
+                            Ok(Some(p)) => {
+                                let seq = cur_state.tx_sequence.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(enc) = wrap_packet_padded(
+                                    &cur_state.cipher,
+                                    &cur_state.nonce_prefix,
+                                    seq,
+                                    p,
+                                    padding_step,
+                                ) {
                                     frame_packet_into(&mut batch_buf, &enc);
                                     tx_pkts_count += 1;
                                 }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-
-                    // Микро-коалесценция (до 0.5 мс) ТОЛЬКО для тяжелого Upload-трафика (>= 256 байт)
-                    // и когда это НЕ форсированный Downlink-опрос. Одиночные TCP ACK (52 байта)
-                    // и пинги уходят мгновенно (0 мкс), не задерживая раскрутку параллельных Download-слотов.
-                    if !is_poll_wakeup && batch_buf.len() >= 256 && batch_buf.len() < uplink_budget_bytes / 2 {
-                        let deadline = tokio::time::Instant::now() + micro_coalesce;
-                        while batch_buf.len() + 1600 <= uplink_budget_bytes {
-                            match tokio::time::timeout_at(deadline, tunnel_packet_rx.recv()).await {
-                                Ok(Some(p)) => {
-                                    let seq = sequence.fetch_add(1, Ordering::Relaxed);
-                                    if let Ok(enc) = wrap_packet_padded(&cipher_ul, &nonce_prefix, seq, p, padding_step) {
-                                        frame_packet_into(&mut batch_buf, &enc);
-                                        tx_pkts_count += 1;
-                                    }
-                                    while batch_buf.len() + 1600 <= uplink_budget_bytes {
-                                        match tunnel_packet_rx.try_recv() {
-                                            Ok(next_p) => {
-                                                let seq = sequence.fetch_add(1, Ordering::Relaxed);
-                                                if let Ok(enc) = wrap_packet_padded(&cipher_ul, &nonce_prefix, seq, next_p, padding_step) {
-                                                    frame_packet_into(&mut batch_buf, &enc);
-                                                    tx_pkts_count += 1;
-                                                }
+                                while batch_buf.len() + 1600 <= uplink_budget_bytes {
+                                    match tunnel_packet_rx.try_recv() {
+                                        Ok(next_p) => {
+                                            let seq = cur_state
+                                                .tx_sequence
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if let Ok(enc) = wrap_packet_padded(
+                                                &cur_state.cipher,
+                                                &cur_state.nonce_prefix,
+                                                seq,
+                                                next_p,
+                                                padding_step,
+                                            ) {
+                                                frame_packet_into(&mut batch_buf, &enc);
+                                                tx_pkts_count += 1;
                                             }
-                                            Err(_) => break,
                                         }
+                                        Err(_) => break,
                                     }
                                 }
-                                _ => break,
                             }
+                            _ => break,
                         }
                     }
                 }
 
                 let payload = batch_buf.split().freeze();
                 batch_buf.reserve(uplink_budget_bytes + 2048);
+                if payload.is_empty() {
+                    drop(permit);
+                    continue;
+                }
 
-                let worker_client = client_pool[rr_counter % pool_size].clone();
+                let worker_client = ul_client_pool[rr_counter % pool_size].clone();
                 rr_counter = rr_counter.wrapping_add(1);
                 let uplink_method_clone = uplink_method.clone();
-                let traffic_url_clone = traffic_url.clone();
-                let profile_ul_clone = profile_ul.clone();
-                let origin_ul_clone = origin_ul.clone();
-                let referer_ul_clone = referer_ul.clone();
-                let cipher_ul_clone = cipher_ul.clone();
-                let rx_reassembler_clone = rx_reassembler.clone();
-                let tunnel_write_clone = tunnel_write_mutex.clone();
-                let downlink_notify_clone = downlink_notify.clone();
-                let downlink_credits_clone = downlink_credits.clone();
-                let max_concurrency = config_ahttp.concurrency;
+                let traffic_url_base = ul_base_url.clone();
+                let profile_clone = ul_profile.clone();
+                let origin_clone = ul_origin.clone();
+                let referer_clone = ul_referer.clone();
+                let state_tx_clone = ul_state_tx.clone();
+                let reauth_lock_clone = ul_reauth_lock.clone();
+                let reauth_ctx_clone = ul_reauth_ctx.clone();
+                let health_pause_clone = ul_health_pause.clone();
+                let global_stop_tx_clone = ul_stop_tx.clone();
+                let mut worker_stop_rx = ul_stop_rx.clone();
+                let downlink_tx_clone = ul_downlink_tx.clone();
+                let failures_clone = ul_failures.clone();
+                let pool_backoff_clone = ul_pool_backoff.clone();
+                let cfg_clone = ul_cfg.clone();
 
                 let req_task = tokio::spawn(async move {
-                    let mut rx_bytes_total = 0usize;
-                    let mut rx_pkts_total = 0usize;
-
-                    {
+                    let maybe_reconnect_gen = {
                         let _permit = permit;
                         let mut success = false;
-                        let mut attempts = 0;
+                        let mut needs_reconnect = false;
+                        let mut attempt: u32 = 0;
+                        let mut last_error: Option<String> = None;
+                        let max_attempts = cfg_clone.max_retries.saturating_add(1).max(1);
+                        let retry_base_ms = cfg_clone.effective_retry_base_ms();
+                        let retry_max_ms = cfg_clone.effective_retry_max_ms();
 
-                        if !payload.is_empty() {
-                            debug!("[AHTTP Client] >>> Sending {} bytes ({} packets)", payload.len(), tx_pkts_count);
-                        }
+                        debug!(
+                            "[AHTTP Client/TX] >>> Sending {} bytes ({} packets)",
+                            payload.len(),
+                            tx_pkts_count
+                        );
 
-                        // Seamless Reconnect: Повторяем до 5 раз при обрывах со стороны CDN
-                        while attempts < 5 {
-                            let req = worker_client
-                                .request(uplink_method_clone.clone(), &traffic_url_clone)
-                                .header("Accept", "*/*");
-                            let req = profile_ul_clone.apply_to_reqwest(
-                                req,
-                                Some(&origin_ul_clone),
-                                Some(&referer_ul_clone),
+                        while attempt < max_attempts {
+                            if *worker_stop_rx.borrow() {
+                                break;
+                            }
+                            if state_tx_clone.borrow().gen_id != cur_state.gen_id {
+                                break;
+                            }
+                            if !wait_pool_backoff(
+                                pool_start,
+                                &pool_backoff_clone,
+                                &mut worker_stop_rx,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+
+                            let send_in_hdr = cfg_clone.send_session_in_header
+                                && !cfg_clone.session_id_header.trim().is_empty();
+                            let req_url = build_traffic_url(
+                                &traffic_url_base,
+                                &cur_state.session_id,
+                                send_in_hdr,
+                                cfg_clone.effective_session_id_query_param(),
+                                false,
                             );
 
-                            // Передаем payload.clone() — zero-copy для Bytes
-                            let res = req.body(reqwest::Body::from(payload.clone())).send().await;
+                            let mut req = worker_client
+                                .request(uplink_method_clone.clone(), &req_url)
+                                .header("Accept", "*/*");
+                            if send_in_hdr {
+                                req = req.header(
+                                    cfg_clone.session_id_header.trim(),
+                                    &cur_state.session_id,
+                                );
+                            }
+                            let req = profile_clone
+                                .apply_to_reqwest(req, Some(&origin_clone), Some(&referer_clone))
+                                .body(reqwest::Body::from(payload.clone()));
 
-                            match res {
+                            match req.send().await {
                                 Ok(resp) if resp.status().is_success() => {
-                                    if let Ok(body) = resp.bytes().await {
-                                        if !body.is_empty() {
-                                            rx_bytes_total = body.len();
-                                            debug!("[AHTTP Client] <<< Received {} bytes", rx_bytes_total);
-                                            let mut cursor = std::io::Cursor::new(body);
-                                            let mut unpacked_batch = Vec::with_capacity(64);
-
-                                            // 1. Дешифруем все пакеты ответа БЕЗ удержания мьютексов
-                                            while let Ok(Some(encrypted_packet)) = read_next_packet(&mut cursor).await {
-                                                if let Ok((seq, decrypted)) = unwrap_packet_with_seq(&cipher_ul_clone, encrypted_packet) {
-                                                    unpacked_batch.push((seq, decrypted));
+                                    // Вычитываем тело ответа (обычно 0 байт `200 OK`), чтобы hyper чисто вернул H2-стрим в пул.
+                                    match tokio::time::timeout(body_read_timeout, resp.bytes()).await
+                                    {
+                                        Ok(Ok(body)) => {
+                                            if !body.is_empty() {
+                                                let mut tmp = BytesMut::from(&body[..]);
+                                                let (unpacked, _, _, _) =
+                                                    decode_ready_stream_frames(
+                                                        &mut tmp,
+                                                        &cur_state.cipher,
+                                                    );
+                                                if !unpacked.is_empty() {
+                                                    let _ = downlink_tx_clone
+                                                        .send((cur_state.gen_id, unpacked))
+                                                        .await;
                                                 }
                                             }
-
-                                            let rx_pkts_count = unpacked_batch.len();
-                                            rx_pkts_total = rx_pkts_count;
-                                            if rx_pkts_count > 0 {
-                                                // 2. Один раз берем лок сборщика и вставляем весь батч
-                                                let ready_packets = {
-                                                    let mut reassembler = rx_reassembler_clone.lock().await;
-                                                    reassembler.insert_batch(unpacked_batch)
-                                                };
-
-                                                // 3. Собираем готовые пакеты в единый буфер и пишем в туннель за ОДИН вызов write_all
-                                                if !ready_packets.is_empty() {
-                                                    let mut out_buf = BytesMut::with_capacity(ready_packets.len() * 1500);
-                                                    for packet in ready_packets {
-                                                        frame_packet_into(&mut out_buf, &packet);
-                                                    }
-                                                    let mut tunnel_write_guard = tunnel_write_clone.lock().await;
-                                                    if tunnel_write_guard.write_all(&out_buf).await.is_err() {
-                                                        warn!("[AHTTP Client] Tunnel stream closed, discarding remaining packets.");
-                                                    }
-                                                }
+                                            success = true;
+                                            break;
+                                        }
+                                        Ok(Err(e)) => {
+                                            let e = anyhow::Error::from(e);
+                                            let msg = format!("Uplink ack read error: {e:#}");
+                                            if !*worker_stop_rx.borrow() {
+                                                warn!(
+                                                    "[AHTTP Client/TX] {} (attempt {}/{})",
+                                                    msg,
+                                                    attempt + 1,
+                                                    max_attempts
+                                                );
                                             }
-                                            debug!("[AHTTP Client] <<< Unpacked {} valid packets", rx_pkts_count);
+                                            last_error = Some(msg);
+                                        }
+                                        Err(_) => {
+                                            let msg = format!(
+                                                "Uplink ack read timed out after {}s",
+                                                body_read_timeout.as_secs()
+                                            );
+                                            if !*worker_stop_rx.borrow() {
+                                                warn!(
+                                                    "[AHTTP Client/TX] {} (attempt {}/{})",
+                                                    msg,
+                                                    attempt + 1,
+                                                    max_attempts
+                                                );
+                                            }
+                                            last_error = Some(msg);
                                         }
                                     }
-                                    success = true;
-                                    break;
                                 }
                                 Ok(resp) => {
-                                    warn!("[AHTTP Client] CDN returned HTTP {}", resp.status());
-                                    if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::NOT_FOUND {
+                                    let status = resp.status();
+                                    let retry_after = parse_retry_after(
+                                        resp.headers(),
+                                        retry_max_ms.max(15_000),
+                                    );
+                                    warn!(
+                                        "[AHTTP Client/TX] CDN/Server returned HTTP {} (attempt {}/{})",
+                                        status,
+                                        attempt + 1,
+                                        max_attempts
+                                    );
+                                    last_error = Some(format!("HTTP {status}"));
+                                    if status == StatusCode::UNAUTHORIZED
+                                        || status == StatusCode::NOT_FOUND
+                                    {
+                                        needs_reconnect = true;
                                         break;
+                                    }
+                                    if status == StatusCode::TOO_MANY_REQUESTS
+                                        || status == StatusCode::SERVICE_UNAVAILABLE
+                                    {
+                                        let delay = retry_after.unwrap_or_else(|| {
+                                            compute_retry_delay(attempt, retry_base_ms, retry_max_ms)
+                                        });
+                                        schedule_pool_backoff(pool_start, &pool_backoff_clone, delay);
                                     }
                                 }
                                 Err(e) => {
-                                    debug!("[AHTTP Client] Request failed: {}", e);
+                                    let e = anyhow::Error::from(e);
+                                    let msg = format!("Uplink request failed: {e:#}");
+                                    if !*worker_stop_rx.borrow() {
+                                        warn!(
+                                            "[AHTTP Client/TX] {} (attempt {}/{})",
+                                            msg,
+                                            attempt + 1,
+                                            max_attempts
+                                        );
+                                    }
+                                    last_error = Some(msg);
                                 }
                             }
 
-                            attempts += 1;
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            attempt += 1;
+                            if attempt < max_attempts {
+                                let delay =
+                                    compute_retry_delay(attempt - 1, retry_base_ms, retry_max_ms);
+                                tokio::select! {
+                                    biased;
+                                    _ = worker_stop_rx.changed() => break,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
                         }
 
-                        if !success && !payload.is_empty() {
-                            warn!("[AHTTP Client] Traffic exchange transaction failed after retries. Payload dropped.");
-                        }
-                    }
-
-                    // Downlink Self-Clocking: если сервер прислал данные, немедленно (без ожидания poll_timeout_ms)
-                    // будим диспетчер для отправки следующего запроса; при получении полного пакета (>= 1300 байт)
-                    // или 2+ пакетов — агрессивно нарассиваем число параллельных poll-запросов до max_concurrency.
-                    if rx_pkts_total > 0 {
-                        if rx_bytes_total >= 1300 || rx_pkts_total >= 2 {
-                            #[allow(deprecated)]
-                            let _ = downlink_credits_clone.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                                Some((c + 3).min(max_concurrency))
-                            });
+                        if success {
+                            failures_clone.store(0, Ordering::Release);
+                            None
+                        } else if !*worker_stop_rx.borrow()
+                            && state_tx_clone.borrow().gen_id == cur_state.gen_id
+                        {
+                            let err_detail = last_error.as_deref().unwrap_or("unknown error");
+                            warn!(
+                                "[AHTTP Client/TX] Uplink batch failed after {max_attempts} attempt(s) ({err_detail}). Payload ({} B) dropped.",
+                                payload.len()
+                            );
+                            let fails = failures_clone.fetch_add(1, Ordering::AcqRel) + 1;
+                            if needs_reconnect
+                                || (cfg_clone.max_consecutive_failures > 0
+                                    && fails >= cfg_clone.max_consecutive_failures)
+                            {
+                                Some(cur_state.gen_id)
+                            } else {
+                                None
+                            }
                         } else {
-                            let _ = downlink_credits_clone.fetch_max(1, Ordering::AcqRel);
+                            None
                         }
-                        downlink_notify_clone.notify_one();
+                    };
+
+                    if let Some(failed_gen) = maybe_reconnect_gen {
+                        let _ = try_reconnect_ahttp(
+                            failed_gen,
+                            &state_tx_clone,
+                            &reauth_lock_clone,
+                            &reauth_ctx_clone,
+                            &health_pause_clone,
+                            &global_stop_tx_clone,
+                            &mut worker_stop_rx,
+                            &downlink_tx_clone,
+                            &failures_clone,
+                        )
+                        .await;
                     }
                 });
+
                 {
-                    let mut guard = inflight_aborts_loop.lock().unwrap();
+                    let mut guard = ul_inflight.lock().unwrap();
                     guard.retain(|h| !h.is_finished());
                     guard.push(req_task.abort_handle());
                 }
 
-                if tunnel_packet_rx.is_closed() { break; }
+                if tunnel_packet_rx.is_closed() {
+                    break;
+                }
             }
 
-            tunnel_reader_task.abort();
-            let _ = tunnel_reader_task.await;
-            info!("[AHTTP] Traffic loop exited cleanly.");
+            let _ = ul_stop_tx.send(true);
+            info!("[AHTTP] Uplink task exited cleanly.");
         });
-        let traffic_loop_abort = traffic_loop_task.abort_handle();
+        let uplink_abort = uplink_task.abort_handle();
+
+        // =====================================================================
+        // ЗАДАЧА 2 (DOWNLINK): Постоянный GET /traffic (Chunked Stream или ?poll=1)
+        // Независим от Uplink, доставляет входящие пакеты с 0 мс задержкой.
+        // =====================================================================
+        let dl_stop_tx = global_stop_tx.clone();
+        let mut dl_stop_rx = global_stop_rx.clone();
+        let mut dl_state_rx = state_tx.subscribe();
+        let dl_state_tx = state_tx.clone();
+        let dl_health_pause = health_pause.clone();
+        let dl_pool_backoff = pool_backoff_ms.clone();
+        let dl_reauth_lock = reauth_lock.clone();
+        let dl_reauth_ctx = reauth_ctx.clone();
+        let dl_downlink_tx = downlink_tx.clone();
+        let dl_failures = consecutive_failures.clone();
+        let dl_cfg = config_ahttp.clone();
+        let dl_base_url = traffic_base_url;
+        let dl_profile = profile;
+        let dl_origin = origin;
+        let dl_referer = referer;
+
+        let downlink_task = tokio::spawn(async move {
+            let headers_timeout = Duration::from_secs(dl_cfg.timeout_secs.max(5));
+            let chunk_read_timeout = dl_cfg.effective_stream_read_timeout();
+            let poll_body_timeout = Duration::from_secs(dl_cfg.timeout_secs.max(10));
+            let retry_base_ms = dl_cfg.effective_retry_base_ms();
+            let retry_max_ms = dl_cfg.effective_retry_max_ms();
+            let mut stream_buf = BytesMut::with_capacity(dl_cfg.coalesce_budget_bytes.max(65536));
+            let mut local_fail_streak: u32 = 0;
+
+            loop {
+                if *dl_stop_rx.borrow() {
+                    break;
+                }
+
+                if dl_health_pause.load(Ordering::Acquire) {
+                    tokio::select! {
+                        biased;
+                        _ = dl_stop_rx.changed() => break,
+                        res = dl_state_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
+                }
+
+                if !wait_pool_backoff(pool_start, &dl_pool_backoff, &mut dl_stop_rx).await {
+                    break;
+                }
+
+                let cur_state = dl_state_tx.borrow().clone();
+                let _ = dl_state_rx.borrow_and_update();
+
+                let send_in_hdr = dl_cfg.send_session_in_header
+                    && !dl_cfg.session_id_header.trim().is_empty();
+                let req_url = build_traffic_url(
+                    &dl_base_url,
+                    &cur_state.session_id,
+                    send_in_hdr,
+                    dl_cfg.effective_session_id_query_param(),
+                    !use_streaming_downlink,
+                );
+
+                let mut req = downlink_client
+                    .request(Method::GET, &req_url)
+                    .header("Accept", "*/*");
+                if send_in_hdr {
+                    req = req.header(dl_cfg.session_id_header.trim(), &cur_state.session_id);
+                }
+                let req = dl_profile.apply_to_reqwest(req, Some(&dl_origin), Some(&dl_referer));
+                let req_started = Instant::now();
+
+                let send_outcome = tokio::select! {
+                    biased;
+                    _ = dl_stop_rx.changed() => break,
+                    res = dl_state_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    r = tokio::time::timeout(headers_timeout, req.send()) => r,
+                };
+
+                let mut needs_reconnect = false;
+                let mut had_error = false;
+                let mut wait_after_iter: Option<Duration> = None;
+
+                match send_outcome {
+                    Ok(Ok(mut resp)) if resp.status().is_success() => {
+                        local_fail_streak = 0;
+                        dl_failures.store(0, Ordering::Release);
+
+                        if use_streaming_downlink {
+                            // --- Потоковый режим: читаем инкрементальные чанки resp.chunk() ---
+                            stream_buf.clear();
+                            loop {
+                                if *dl_stop_rx.borrow() {
+                                    break;
+                                }
+                                if dl_state_tx.borrow().gen_id != cur_state.gen_id {
+                                    break;
+                                }
+
+                                let chunk_outcome = tokio::select! {
+                                    biased;
+                                    _ = dl_stop_rx.changed() => break,
+                                    res = dl_state_rx.changed() => {
+                                        if res.is_err() {
+                                            break;
+                                        }
+                                        if dl_state_tx.borrow().gen_id != cur_state.gen_id {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    r = tokio::time::timeout(chunk_read_timeout, resp.chunk()) => r,
+                                };
+
+                                match chunk_outcome {
+                                    Ok(Ok(Some(chunk))) => {
+                                        local_fail_streak = 0;
+                                        dl_failures.store(0, Ordering::Release);
+                                        if chunk.is_empty() {
+                                            continue;
+                                        }
+
+                                        let chunk_len = chunk.len();
+                                        stream_buf.extend_from_slice(&chunk);
+                                        let (unpacked_batch, bad_packets, first_unwrap_err, framing_err) =
+                                            decode_ready_stream_frames(
+                                                &mut stream_buf,
+                                                &cur_state.cipher,
+                                            );
+
+                                        if let Some(ref e) = first_unwrap_err {
+                                            warn!(
+                                                "[AHTTP Client/RX] Failed to decrypt/unwrap {bad_packets} packet(s) in {chunk_len} B stream chunk: {e:#}"
+                                            );
+                                        }
+                                        if let Some(ref e) = framing_err {
+                                            warn!(
+                                                "[AHTTP Client/RX] Stream framing decode error ({chunk_len} B chunk): {e:#}"
+                                            );
+                                            had_error = true;
+                                            break;
+                                        }
+
+                                        if !unpacked_batch.is_empty() {
+                                            debug!(
+                                                "[AHTTP Client/RX] <<< Streamed {} bytes ({} packets)",
+                                                chunk_len,
+                                                unpacked_batch.len()
+                                            );
+                                            if dl_downlink_tx
+                                                .send((cur_state.gen_id, unpacked_batch))
+                                                .await
+                                                .is_err()
+                                            {
+                                                let _ = dl_stop_tx.send(true);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(Ok(None)) => {
+                                        // Штатный EOF (`0\r\n\r\n`) — сервер планово ротирует поток до 100s лимита CF.
+                                        if !stream_buf.is_empty() {
+                                            warn!(
+                                                "[AHTTP Client/RX] Streaming downlink EOF with {} incomplete trailing bytes",
+                                                stream_buf.len()
+                                            );
+                                        } else {
+                                            debug!(
+                                                "[AHTTP Client/RX] Downlink stream rotated cleanly (EOF); reopening immediately"
+                                            );
+                                        }
+                                        break;
+                                    }
+                                    Ok(Err(e)) => {
+                                        if !*dl_stop_rx.borrow()
+                                            && dl_state_tx.borrow().gen_id == cur_state.gen_id
+                                        {
+                                            let e = anyhow::Error::from(e);
+                                            warn!("[AHTTP Client/RX] Downlink stream chunk error: {e:#}");
+                                            had_error = true;
+                                        }
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        if !*dl_stop_rx.borrow()
+                                            && dl_state_tx.borrow().gen_id == cur_state.gen_id
+                                        {
+                                            warn!(
+                                                "[AHTTP Client/RX] Downlink stream chunk read timed out after {}s",
+                                                chunk_read_timeout.as_secs()
+                                            );
+                                            had_error = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            // --- Буферизованный режим (?cdn=1 / ?poll=1): конечный ответ с Content-Length ---
+                            let body_outcome = tokio::select! {
+                                biased;
+                                _ = dl_stop_rx.changed() => break,
+                                res = dl_state_rx.changed() => {
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                r = tokio::time::timeout(poll_body_timeout, resp.bytes()) => r,
+                            };
+
+                            match body_outcome {
+                                Ok(Ok(body)) if !body.is_empty() => {
+                                    let rx_bytes_total = body.len();
+                                    debug!("[AHTTP Client/RX] <<< Polled {} bytes", rx_bytes_total);
+
+                                    let mut cursor = std::io::Cursor::new(body);
+                                    let mut unpacked_batch = Vec::with_capacity(64);
+                                    let mut framing_err: Option<anyhow::Error> = None;
+                                    let mut bad_packets = 0usize;
+                                    let mut first_unwrap_err: Option<anyhow::Error> = None;
+
+                                    loop {
+                                        match read_next_packet(&mut cursor).await {
+                                            Ok(Some(encrypted_packet)) => {
+                                                match unwrap_packet_with_seq(
+                                                    &cur_state.cipher,
+                                                    &encrypted_packet,
+                                                ) {
+                                                    Ok((seq, decrypted)) => {
+                                                        unpacked_batch.push((seq, decrypted));
+                                                    }
+                                                    Err(e) => {
+                                                        bad_packets += 1;
+                                                        if first_unwrap_err.is_none() {
+                                                            first_unwrap_err = Some(e);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Ok(None) => break,
+                                            Err(e) => {
+                                                framing_err = Some(anyhow::Error::from(e));
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(ref e) = framing_err {
+                                        warn!(
+                                            "[AHTTP Client/RX] Poll response frame decode error ({rx_bytes_total} B): {e:#}"
+                                        );
+                                    }
+                                    if let Some(ref e) = first_unwrap_err {
+                                        warn!(
+                                            "[AHTTP Client/RX] Failed to decrypt/unwrap {bad_packets} packet(s) from {rx_bytes_total} B poll response: {e:#}"
+                                        );
+                                    }
+
+                                    if unpacked_batch.is_empty() {
+                                        warn!(
+                                            "[AHTTP Client/RX] Non-empty poll response ({rx_bytes_total} B) yielded 0 packets"
+                                        );
+                                        had_error = true;
+                                    } else {
+                                        local_fail_streak = 0;
+                                        dl_failures.store(0, Ordering::Release);
+                                        debug!(
+                                            "[AHTTP Client/RX] <<< Unpacked {} valid packets",
+                                            unpacked_batch.len()
+                                        );
+                                        if dl_downlink_tx
+                                            .send((cur_state.gen_id, unpacked_batch))
+                                            .await
+                                            .is_err()
+                                        {
+                                            let _ = dl_stop_tx.send(true);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(Ok(_empty_body)) => {
+                                    // Сервер уже держал long-poll (idle_poll_timeout_ms); если вернулся мгновенно (< 50мс),
+                                    // ставим короткую паузу от busy-spin, иначе переоткрываем poll без задержки.
+                                    local_fail_streak = 0;
+                                    dl_failures.store(0, Ordering::Release);
+                                    if req_started.elapsed() < Duration::from_millis(50)
+                                        && dl_cfg.idle_poll_interval_ms > 0
+                                    {
+                                        wait_after_iter = Some(Duration::from_millis(
+                                            dl_cfg.idle_poll_interval_ms,
+                                        ));
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    if !*dl_stop_rx.borrow() {
+                                        let e = anyhow::Error::from(e);
+                                        warn!("[AHTTP Client/RX] Poll body read error: {e:#}");
+                                    }
+                                    had_error = true;
+                                }
+                                Err(_) => {
+                                    if !*dl_stop_rx.borrow() {
+                                        warn!(
+                                            "[AHTTP Client/RX] Poll body read timed out after {}s",
+                                            poll_body_timeout.as_secs()
+                                        );
+                                    }
+                                    had_error = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(resp)) => {
+                        let status = resp.status();
+                        let retry_after =
+                            parse_retry_after(resp.headers(), retry_max_ms.max(15_000));
+                        warn!("[AHTTP Client/RX] CDN/Server returned HTTP {}", status);
+                        if status == StatusCode::UNAUTHORIZED || status == StatusCode::NOT_FOUND {
+                            needs_reconnect = true;
+                        } else if status == StatusCode::TOO_MANY_REQUESTS
+                            || status == StatusCode::SERVICE_UNAVAILABLE
+                        {
+                            let delay = retry_after.unwrap_or_else(|| {
+                                compute_retry_delay(local_fail_streak, retry_base_ms, retry_max_ms)
+                            });
+                            schedule_pool_backoff(pool_start, &dl_pool_backoff, delay);
+                        }
+                        had_error = true;
+                    }
+                    Ok(Err(e)) => {
+                        if !*dl_stop_rx.borrow() {
+                            let e = anyhow::Error::from(e);
+                            warn!("[AHTTP Client/RX] Downlink request failed: {e:#}");
+                        }
+                        had_error = true;
+                    }
+                    Err(_) => {
+                        if !*dl_stop_rx.borrow() {
+                            warn!(
+                                "[AHTTP Client/RX] Downlink headers timed out after {}s",
+                                headers_timeout.as_secs()
+                            );
+                        }
+                        had_error = true;
+                    }
+                }
+
+                if *dl_stop_rx.borrow() {
+                    break;
+                }
+
+                if (had_error || needs_reconnect)
+                    && dl_state_tx.borrow().gen_id == cur_state.gen_id
+                {
+                    local_fail_streak = local_fail_streak.saturating_add(1);
+                    let global_fails = dl_failures.fetch_add(1, Ordering::AcqRel) + 1;
+
+                    if needs_reconnect
+                        || (dl_cfg.max_consecutive_failures > 0
+                            && global_fails >= dl_cfg.max_consecutive_failures)
+                    {
+                        let _ = try_reconnect_ahttp(
+                            cur_state.gen_id,
+                            &dl_state_tx,
+                            &dl_reauth_lock,
+                            &dl_reauth_ctx,
+                            &dl_health_pause,
+                            &dl_stop_tx,
+                            &mut dl_stop_rx,
+                            &dl_downlink_tx,
+                            &dl_failures,
+                        )
+                        .await;
+                        local_fail_streak = 0;
+                    } else if wait_after_iter.is_none() {
+                        wait_after_iter = Some(compute_retry_delay(
+                            local_fail_streak.saturating_sub(1),
+                            retry_base_ms,
+                            retry_max_ms,
+                        ));
+                    }
+                }
+
+                if let Some(delay) = wait_after_iter {
+                    tokio::select! {
+                        biased;
+                        _ = dl_stop_rx.changed() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+
+            let _ = dl_stop_tx.send(true);
+            info!("[AHTTP] Downlink task exited cleanly.");
+        });
+        let downlink_abort = downlink_task.abort_handle();
 
         info!("[AHTTP] Transport session initialized.");
 
         let shutdown_hook: super::ShutdownHook = Box::pin(async move {
+            let _ = global_stop_tx.send(true);
             concurrency_sem_shutdown.close();
-            traffic_loop_abort.abort();
+            uplink_abort.abort();
+            downlink_abort.abort();
             tunnel_reader_abort.abort();
+            downlink_sink_abort.abort();
             let mut guard = inflight_aborts.lock().unwrap();
             for h in guard.drain(..) {
                 h.abort();
@@ -576,5 +1625,95 @@ impl ClientTransport for AHttpTransport {
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn retry_after_parser_handles_numeric_seconds_and_clamping() {
+        let mut headers = HeaderMap::new();
+        assert!(parse_retry_after(&headers, 15_000).is_none());
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(
+            parse_retry_after(&headers, 15_000),
+            Some(Duration::from_secs(3))
+        );
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(
+            parse_retry_after(&headers, 15_000),
+            Some(Duration::from_millis(15_000))
+        );
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(
+            parse_retry_after(&headers, 15_000),
+            Some(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn build_traffic_url_handles_header_and_poll_combinations() {
+        assert_eq!(
+            build_traffic_url("https://ex.com/api/traffic", "abc", true, "session_id", false),
+            "https://ex.com/api/traffic"
+        );
+        assert_eq!(
+            build_traffic_url("https://ex.com/api/traffic", "abc", true, "session_id", true),
+            "https://ex.com/api/traffic?poll=1"
+        );
+        assert_eq!(
+            build_traffic_url("https://ex.com/api/traffic", "abc", false, "sid", false),
+            "https://ex.com/api/traffic?sid=abc"
+        );
+        assert_eq!(
+            build_traffic_url("https://ex.com/api/traffic", "abc", false, "sid", true),
+            "https://ex.com/api/traffic?sid=abc&poll=1"
+        );
+    }
+
+    #[test]
+    fn decode_ready_stream_frames_handles_partial_and_multi_frames() {
+        let key = [0x42u8; 32];
+        let cipher = Cipher::new(&key);
+        let prefix = [1u8, 2, 3, 4];
+
+        let p1 = wrap_packet_padded(&cipher, &prefix, 10, Bytes::from_static(b"hello-world"), 0)
+            .unwrap();
+        let p2 = wrap_packet_padded(&cipher, &prefix, 11, Bytes::new(), 0).unwrap();
+
+        let mut wire = BytesMut::new();
+        frame_packet_into(&mut wire, &p1);
+        frame_packet_into(&mut wire, &p2);
+
+        // Режем поток посреди второго фрейма, проверяя склейку между чанками HTTP
+        let split_at = wire.len() - 5;
+        let first_half = wire.split_to(split_at);
+        let second_half = wire;
+
+        let mut stream_buf = BytesMut::from(&first_half[..]);
+        let (out1, bad1, err1, frame_err1) = decode_ready_stream_frames(&mut stream_buf, &cipher);
+        assert_eq!(bad1, 0);
+        assert!(err1.is_none());
+        assert!(frame_err1.is_none());
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].0, 10);
+        assert_eq!(out1[0].1.as_ref(), b"hello-world");
+        assert!(!stream_buf.is_empty());
+
+        stream_buf.extend_from_slice(&second_half);
+        let (out2, bad2, err2, frame_err2) = decode_ready_stream_frames(&mut stream_buf, &cipher);
+        assert_eq!(bad2, 0);
+        assert!(err2.is_none());
+        assert!(frame_err2.is_none());
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].0, 11);
+        assert!(out2[0].1.is_empty());
+        assert!(stream_buf.is_empty());
     }
 }

@@ -16,17 +16,18 @@ gateway = "172.112.222.1"
 
 # IP-адрес, который будет присвоен TUN-интерфейсу самого сервера.
 # Этот адрес должен находиться в той же подсети, что и `net`.
-self_ip = "172.122.222.2"
+self_ip = "172.112.222.2"
 
 # Имя, которое будет присвоено виртуальному сетевому TUN-интерфейсу
 # на стороне сервера.
 if_name = "anet-server"
 
 # Максимальный размер пакета (MTU) для TUN-интерфейса и транспортов SSH/QUIC/VNC/WS/AHTTP.
-#   - Рекомендуемое значение: 1400 (даже если WRTC на этом же сервере работает через CF WARP!).
-#   - Для транспорта WRTC сервер и клиент автоматически ограничивают эффективный MTU туннеля
-#     по параметру `max_video_batch_bytes` в секции `[wrtc]` (`1230 -> MTU 1260` на чистом коннекте,
-#     `960 -> MTU 990` при работе WRTC через CF WARP `wgcf-profile`), не занижая при этом MTU для SSH/QUIC/VNC.
+#   - На прямом канале: рекомендуемое значение 1400.
+#   - Если ВЕСЬ сервер или QUIC/WRTC работают через Cloudflare WARP (`wgcf-profile`, внешний MTU 1280):
+#     снижайте `[network] mtu = 1100` (или <= 1200) во избежание внешней IP-фрагментации и замираний трафика.
+#   - Для транспорта WRTC при `max_video_batch_bytes = 960` сервер и клиент дополнительно зажимают
+#     эффективный MTU видео-туннеля до 990 байт без необходимости занижать общий MTU для SSH/QUIC/VNC.
 mtu = 1400
 
 # =========================================================================
@@ -70,10 +71,28 @@ traffic_path = "/traffic"
 # Лимит буфера чтения HTTP-заголовков для защиты веб-сервера от DoS/Slowloris атак
 max_header_bytes = 16384
 
+# Максимальный размер тела входящего HTTP-запроса (поддерживаются Content-Length и Transfer-Encoding: chunked от Cloudflare)
+max_body_bytes = 4194304
+
+# Таймауты чтения HTTP-заголовков/тела, записи ответа/чанка (мс) и ожидания на idle keep-alive сокете (сек)
+read_timeout_ms = 15000
+write_timeout_ms = 15000
+idle_keepalive_timeout_secs = 75
+
+# Период фоновой очистки устаревших сессий AHTTP из памяти (сек)
+session_gc_interval_secs = 15
+
+# HTTP-заголовок и query-параметр URL, из которых сервер извлекает идентификатор сессии
+session_id_header = "X-Session-Id"
+session_id_query_param = "session_id"
+
 # Маска HTTP-заголовков для ответа клиенту в фазе Traffic.
 # Вы можете менять Content-Type (например, на image/jpeg), добавлять любые фейковые куки
 # или кастомные заголовки вроде X-Cache-Status: HIT для мимикрии под кэш-промахи CDN.
-# ВАЖНО: Символы {} обязательны — в них сервер автоматически подставит размер бинарной пачки (Content-Length).
+# ВАЖНО:
+#   - Для POST-квитанций и `?cdn=1`/`?poll=1` сервер подставляет размер в `Content-Length: {}`.
+#   - Для потокового `GET /traffic` (по умолчанию) сервер автоматически вырезает `Content-Length`
+#     и добавляет `Transfer-Encoding: chunked` по RFC 9112, сохраняя остальные заголовки мимикрии.
 response_headers = """
 HTTP/1.1 200 OK
 Content-Type: video/mp4
@@ -83,16 +102,71 @@ X-Accel-Buffering: no
 Content-Length: {}
 Connection: keep-alive\n\n"""
 
-# Максимальный размер скользящего окна реассемблирования на сервере
-reassembly_queue_max_size = 1024
+# --- Настройки раздельного дуплекса UP/DOWN (POST Uplink + Chunked GET Downlink) ---
 
-# Бюджет коалесценции downlink-пакетов (в байтах).
-# Рекомендуется 128 КБ (131072) для баланса пропускной способности и низкого джиттера.
+# Максимальная длительность одного потокового `GET /traffic` (сек) до планового EOF (`0\r\n\r\n`).
+# Значение 55 сек держит поток безопасно ниже 100s таймаута Cloudflare; клиент тут же открывает следующий GET.
+stream_max_duration_secs = 55
+
+# Интервал отправки лёгких зашифрованных keepalive-кадров (0 Б нагрузки) в потоковый GET при простое (сек, 0 = выкл).
+# Должен быть меньше клиентского `[ahttp].stream_read_timeout_secs` (по умолчанию 35s).
+stream_keepalive_secs = 20
+
+# Ёмкость внутренней очереди downlink-пакетов на одну сессию (в пакетах; 0 = 4096).
+downlink_queue_capacity = 4096
+
+# Максимальный размер скользящего окна переупорядочивания Uplink на сервере и таймаут дыры последовательности (мс)
+reassembly_queue_max_size = 1024
+reassembly_gap_timeout_ms = 150
+
+# Бюджет коалесценции downlink-пакетов на один HTTP chunk / poll-ответ (байт)
 coalesce_budget_bytes = 131072
 
-# Задержка удержания poll-сессии сервером (в миллисекундах) при отсутствии пакетов.
-# Рекомендуемый диапазон: 20 - 30 мс.
+# Параметры ниже используются только для fallback-режима (`?cdn=1` / `?poll=1` / `?stream=0`):
+coalesce_max_wait_ms = 4
+coalesce_gap_timeout_us = 1000
 poll_timeout_ms = 25
+idle_poll_timeout_ms = 1500
+heavy_uplink_threshold_bytes = 8192
+
+[websocket]
+# Максимальный размер окна переупорядочивания входящих пакетов (`ReassemblyQueue`)
+# при работе мульти-сокетного пула `WSS ?pool=N`.
+# Для каналов 250+ Мбит/с рекомендуется увеличивать до 4096..8192.
+reassembly_queue_max_size = 2048
+
+# Таймаут ожидания задержавшегося/потерянного пакета на дыре последовательности (мс).
+reassembly_gap_timeout_ms = 60
+
+# Таймаут записи одного WebSocket-фрейма (мс). Защищает от зависания на «чёрной дыре» TCP / NAT.
+write_timeout_ms = 10000
+
+# Таймаут штатного закрытия WebSocket-сокета (мс).
+close_timeout_ms = 2000
+
+# Таймаут HTTP Upgrade и фаз ASTP-рукопожатия / `WS_MUX_BIND` на сервере (сек).
+handshake_timeout_secs = 15
+
+# Диапазон случайного интервала отправки серверных keepalive Ping-фреймов (сек).
+ping_interval_min_secs = 22
+ping_interval_max_secs = 52
+
+# Бюджет коалесценции пакетов на один сокет при active_sockets > 1 (байт) и при одиночном сокете (байт).
+pool_coalesce_budget_bytes = 16384
+single_coalesce_budget_bytes = 65536
+
+# Лимит размера одного WebSocket-сообщения/фрейма и буферов `tokio-tungstenite` (байт).
+max_message_size = 262144
+read_buffer_size = 131072
+write_buffer_size = 131072
+max_write_buffer_size = 524288
+
+# Окно удержания suspended-сессии для `resume_session_id` после обрыва всех сокетов (сек).
+resume_window_secs = 45
+
+# Разрешать ли создание новой сессии (с перепроверкой AuthProvider и освобождением
+# старой полумёртвой записи с тем же session_id), если resume_session_id уже истёк/отсутствует.
+resume_allow_fresh_fallback = true
 
 # =========================================================================
 # ANET Server: Аутентификация и авторизация
@@ -232,10 +306,37 @@ min_jitter_ns = 1000000
 # По умолчанию: 5000000 (5 ms)
 max_jitter_ns = 5000000
 
-# Включить фрагментацию первого пакета
+# -------------------------------------------------------------------------
+# L4 TCP-фрагментация исходящего TLS ClientHello (`tlshello`)
+# -------------------------------------------------------------------------
+# Используется сервером для исходящих TLS-подключений к внешним узлам (WRTC HTTP/XMPP/Colibri-WS/TURNS, IMAP).
+# В отличие от старой ASTP-фрагментации (`frag_enabled`), `tls_frag_*` режет открытый TLS ClientHello
+# (`0x16 0x03`, включая SNI) на уровне L4 TCP-сегментов на заданную длину `tls_frag_length` с паузой
+# `tls_frag_delay_ms`. Формат диапазонов (как в Xcore): "X..Y" или одиночное число "N".
+tls_frag_enabled = false
+tls_frag_length = "10..20"
+tls_frag_delay_ms = "0"
+
+# -------------------------------------------------------------------------
+# Старая ASTP-фрагментация первого пакета (QUIC / VNC)
+# -------------------------------------------------------------------------
+# Режет первый ответный пакет сервера уже после установки транспорта (полезно для `quic` и `vnc`).
+# Новый синтаксис диапазона `frag_chunks = "X..Y"` (как в Xcore) имеет приоритет над min/max.
 frag_enabled = false
+frag_chunks = "2..4"
 frag_min_chunks = 2
 frag_max_chunks = 3
+
+# Готовые пресеты (раскомментируйте нужный набор при необходимости):
+# Пресет 1 (Исходящий WRTC/IMAP через DPI с блокировкой SNI):
+#   tls_frag_enabled = true
+#   tls_frag_length = "8..16"
+#   tls_frag_delay_ms = "1..3"
+#   frag_enabled = false
+# Пресет 2 (Старая ASTP-фрагментация для QUIC/VNC):
+#   tls_frag_enabled = false
+#   frag_enabled = true
+#   frag_chunks = "2..4"
 
 # -------------------------------------------------------------------------
 # Маскировка TLS-отпечатка BoringSSL (JA3/JA4) и синхронизация с HTTP (L4/L7)
@@ -481,6 +582,10 @@ turn_refresh_interval_secs = 90
 #          JVB-канала с кодом `CloseFrame { code: Away, reason: "endpoint closed" }`.
 jvb_use_turn = false
 # jvb_use_turn = true # включать ТОЛЬКО если прямой UDP до JVB (10000-10010/udp) полностью заблокирован провайдером
+
+# Приоритет локального TLS-прокси `turns_proxy` (TCP:443) при сборе ICE-кандидатов сервера (полезно при фильтрации UDP со стороны хостера).
+turns_proxy_priority = false
+# turns_proxy_priority = true # приоритет TURNS TCP:443 (Tier 1) перед UDP TURN
 
 # --- Параметры буферов, MTU и микро-батчинга VP8 (`media_video`) ---
 
