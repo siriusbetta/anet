@@ -1163,9 +1163,10 @@ pub mod desktop {
             assert_eq!(best.ifindex, 1);
             assert_eq!(best.luid, Some(1));
 
-            // route metric + interface metric: third is actually better than first.
+            // Эффективные метрики: first = 10 + 250 = 260,
+            // third = 200 + 1 = 201; меньшая effective metric выбирает third.
             let best = select_unique_ipv4_default(&[
-                candidate(first, 1, Some(1), 10, 100),
+                candidate(first, 1, Some(1), 10, 250),
                 candidate(third, 3, Some(3), 200, 1),
             ])
             .unwrap();
