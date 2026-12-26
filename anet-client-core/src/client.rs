@@ -666,7 +666,7 @@ impl AnetClient {
             }
         }
 
-        for bypass_ip in result.bypass_ips {
+        for bypass_ip in result.bypass_ips.iter().copied() {
             if bypass_ip.is_ipv4() && !bypass_ip.is_loopback() {
                 bypass_ips.push(bypass_ip);
             }

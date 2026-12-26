@@ -3,7 +3,7 @@ use crate::config::{CoreConfig, ServerConfig};
 use crate::traits::{
     BypassRouteOutcome, DynamicBypassLease, LiveBypassAnchor, RouteManager,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use hickory_resolver::config::{
     LookupIpStrategy, NameServerConfigGroup, ResolveHosts, ResolverConfig, ResolverOpts,
 };
@@ -742,7 +742,7 @@ where
     }
 }
 
-fn has_configured_ipv4_dns(dns_servers: &[String]) -> bool {
+pub(super) fn has_configured_ipv4_dns(dns_servers: &[String]) -> bool {
     dns_servers
         .iter()
         .any(|value| matches!(value.trim().parse::<IpAddr>(), Ok(IpAddr::V4(_))))

@@ -6,15 +6,17 @@ pub mod macos {
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod desktop {
     use crate::traits::{
-        BypassRouteOutcome, BypassRouteRegistration, DynamicBypassLease,
-        LiveBypassAnchor, RouteManager,
+        BypassRouteRegistration, DynamicBypassLease, LiveBypassAnchor, RouteManager,
     };
+    #[cfg(target_os = "windows")]
+    use crate::traits::BypassRouteOutcome;
     use crate::events::{status, warn, err};
     use anyhow::Context;
     use anyhow::Result;
     use async_trait::async_trait;
     use log::{debug, error, info, warn};
     use net_route::{Handle, Route};
+    #[cfg(target_os = "windows")]
     use std::io::ErrorKind;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

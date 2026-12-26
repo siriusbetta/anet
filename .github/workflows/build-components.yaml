@@ -852,6 +852,7 @@ jobs:
     name: "Build & Push WebUI to GHCR"
     runs-on: "ubuntu-24.04"
     needs: "test"
+    if: github.ref == 'refs/heads/master'
     permissions:
       contents: read
       packages: write
@@ -887,6 +888,7 @@ jobs:
     name: "Build & Push Auth Backend to GHCR"
     runs-on: "ubuntu-24.04"
     needs: "test"
+    if: github.ref == 'refs/heads/master'
     permissions:
       contents: read
       packages: write
