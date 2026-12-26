@@ -67,7 +67,7 @@ impl RefreshState {
     }
 
     fn mark_anchor_invalid(&self, reason: &str) {
-        self.anchor_invalid.store(true, Ordering::AcqRel);
+        self.anchor_invalid.store(true, Ordering::Release);
         self.mark_fallback_required(reason);
     }
 
