@@ -899,6 +899,9 @@ pub struct WebSocketConfig {
     /// Немедленно прерывать цикл `reconnect_astp_session`, если сервер выдал новый
     /// туннельный IP/шлюз (чтобы ядро клиента сразу перенастроило TUN).
     pub abort_on_ip_change: bool,
+    /// Экспериментальный Windows-only refresh A-записей WSS после поднятия TUN.
+    /// По умолчанию выключен; при выключенном флаге сохраняется поведение e371533.
+    pub dns_refresh: bool,
 }
 
 impl Default for WebSocketConfig {
@@ -928,6 +931,7 @@ impl Default for WebSocketConfig {
             reconnect_retry_min_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MIN_MS,
             reconnect_retry_max_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MAX_MS,
             abort_on_ip_change: true,
+            dns_refresh: false,
         }
     }
 }
@@ -1145,7 +1149,7 @@ impl CoreConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServerConfig, TransportMode};
+    use super::{ServerConfig, TransportMode, WebSocketConfig};
     use serde::Deserialize;
 
     #[test]
@@ -1183,6 +1187,17 @@ mod tests {
         };
         assert_eq!(imaps_no_port.mode().unwrap(), TransportMode::Imap);
         assert_eq!(imaps_no_port.endpoint().unwrap(), "imap.yandex.ru:993");
+    }
+
+    #[test]
+    fn websocket_dns_refresh_defaults_to_false() {
+        assert!(!WebSocketConfig::default().dns_refresh);
+    }
+
+    #[test]
+    fn websocket_dns_refresh_deserializes() {
+        let cfg: WebSocketConfig = toml::from_str("dns_refresh = true").unwrap();
+        assert!(cfg.dns_refresh);
     }
 
     #[test]
@@ -1520,4 +1535,3 @@ mod tests {
         assert_eq!(custom_cfg.ahttp.effective_session_id_query_param(), "sid");
     }
 }
-

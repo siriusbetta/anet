@@ -5,6 +5,43 @@ use bytes::Bytes;
 use std::net::IpAddr;
 use tokio::sync::mpsc;
 
+/// Идентификатор конкретного жизненного цикла транспорта для dynamic bypass.
+/// Ноль зарезервирован и означает отсутствие разрешения.
+pub type DynamicBypassLease = u64;
+
+/// Сохранённый физический anchor, через который должны идти bypass-маршруты.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveBypassAnchor {
+    pub gateway: IpAddr,
+    pub ifindex: u32,
+    /// LUID интерфейса. На Windows обязателен для experimental refresh; на других
+    /// платформах остаётся `None`.
+    pub luid: Option<u64>,
+}
+
+/// Результат добавления динамического bypass-маршрута.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BypassRouteOutcome {
+    /// Маршрут добавлен этим вызовом и будет удалён при restore_routes.
+    Added,
+    /// Такой маршрут уже был добавлен ANET.
+    AlreadyOwned,
+    /// Такой маршрут уже существовал до ANET и не должен удаляться.
+    AlreadyExternal,
+}
+
+/// Результат операции ensure dynamic bypass.
+///
+/// `outcome` отвечает за учёт владения, а `publishable` — за пригодность
+/// маршрута для публикации нового DNS target set. После успешного add эти
+/// свойства проверяются независимо: подтверждённый маршрут должен быть учтён
+/// для cleanup даже при ошибке последующей проверки таблицы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassRouteRegistration {
+    pub outcome: BypassRouteOutcome,
+    pub publishable: bool,
+}
+
 /// Интерфейс для управления системной маршрутизацией.
 /// На Linux/Windows это будет вызов `ip route`/`route`.
 /// На Android это будет пустая заглушка (NoOp), т.к. Android делает это сам.
@@ -44,6 +81,41 @@ pub trait RouteManager: Send + Sync {
 
     /// Восстановить маршрутизацию
     async fn restore_routes(&self) -> Result<()>;
+
+    /// Открыть lease экспериментального dynamic bypass для нового жизненного цикла
+    /// транспорта. Реализовано только для Windows desktop route manager.
+    ///
+    /// Lease не даёт права добавлять маршруты до успешной проверки anchor в
+    /// `backup_routes`; открытие нового lease инвалидирует предыдущий.
+    async fn open_dynamic_bypass_lease(&self) -> Result<Option<DynamicBypassLease>> {
+        Ok(None)
+    }
+
+    /// Закрыть lease после остановки worker/drain. Не затрагивает более новый lease.
+    async fn close_dynamic_bypass_lease(&self, _lease: DynamicBypassLease) -> Result<()> {
+        Ok(())
+    }
+
+    /// Вернуть сохранённый физический anchor, если он всё ещё совпадает с текущим
+    /// физическим default-маршрутом и разрешения данного lease. `Ok(None)` означает,
+    /// что менеджер не поддерживает anchor или lease не активен.
+    async fn live_bypass_anchor(
+        &self,
+        _lease: DynamicBypassLease,
+    ) -> Result<Option<LiveBypassAnchor>> {
+        Ok(None)
+    }
+
+    /// Добавить динамический /32, не удаляя существовавшие до ANET маршруты.
+    /// Реализовано только для desktop-менеджера; остальные платформы не активируют refresh.
+    async fn ensure_dynamic_bypass_route(
+        &self,
+        _lease: DynamicBypassLease,
+        _target: IpAddr,
+        _prefix: u8,
+    ) -> Result<BypassRouteRegistration> {
+        anyhow::bail!("dynamic bypass routes are not supported by this route manager")
+    }
 }
 
 /// Интерфейс для создания/настройки TUN устройства.

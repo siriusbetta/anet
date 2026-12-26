@@ -16,7 +16,8 @@ use crate::statistic::{
 };
 use crate::traits::{RouteManager, TunFactory};
 use crate::transport::factory::create_transport;
-use crate::transport::ShutdownHook;
+use crate::transport::websocket::dns_refresh_enabled_for;
+use crate::transport::{ConnectionResult, ShutdownHook};
 #[cfg(all(windows, feature = "per-app"))]
 use anet_appfilter::{AppFilter, AppPolicy};
 use anet_common::boring_tls::set_default_tls_config;
@@ -68,6 +69,7 @@ struct RunningSession {
     dns_aborts: Arc<Mutex<Vec<AbortHandle>>>,
     iface_name: String,
     shutdown_hook: Option<ShutdownHook>,
+    refresh_drain: Option<ShutdownHook>,
 }
 
 pub struct AnetClient {
@@ -80,6 +82,9 @@ pub struct AnetClient {
     stop_requested: AtomicBool,
     permanently_cancelled: AtomicBool,
     is_active: AtomicBool,
+    /// Ожидается ли для текущей попытки experimental refresh-транспорт.
+    /// Устанавливается до connect и сбрасывается при выходе из connect_and_run.
+    experimental_refresh_active: AtomicBool,
     cancel_signal: Arc<Notify>,
     active_finished_notify: Arc<Notify>,
 }
@@ -104,6 +109,7 @@ impl AnetClient {
             stop_requested: AtomicBool::new(false),
             permanently_cancelled: AtomicBool::new(false),
             is_active: AtomicBool::new(false),
+            experimental_refresh_active: AtomicBool::new(false),
             cancel_signal: Arc::new(Notify::new()),
             active_finished_notify: Arc::new(Notify::new()),
         }
@@ -483,6 +489,28 @@ impl AnetClient {
         Ok((tx, rx, iface, None))
     }
 
+    /// Остановить транспорт; при наличии refresh-drain дождаться его и, если
+    /// указано, вернуть routes. Не отменяет начатую blocking route-операцию:
+    /// drain/route-manager barrier дожидается её завершения.
+    async fn abort_connection_attempt(
+        &self,
+        result: &mut ConnectionResult,
+        close_reason: &[u8],
+        shutdown_timeout: Duration,
+        restore_routes: bool,
+    ) {
+        abort_connection_parts(
+            self.route_manager.as_ref(),
+            &mut result.shutdown_hook,
+            &result.endpoint,
+            &mut result.refresh_drain,
+            close_reason,
+            shutdown_timeout,
+            restore_routes,
+        )
+        .await;
+    }
+
     async fn connect_and_run(
         &self,
         server: &ServerConfig,
@@ -491,54 +519,115 @@ impl AnetClient {
         let mut config_clone = self.config.clone();
         config_clone.sanitize()?;
 
-        let transport = create_transport(&config_clone, server)?;
+        let experimental_refresh = dns_refresh_enabled_for(&config_clone, server);
+        self.experimental_refresh_active
+            .store(experimental_refresh, Ordering::SeqCst);
+        let _experimental_refresh_guard =
+            ExperimentalRefreshGuard(&self.experimental_refresh_active);
+
+        let transport = create_transport(&config_clone, server, self.route_manager.clone())?;
         let conn_timeout = Duration::from_secs(server.timeout_secs.max(30));
 
         let connect_fut = transport.connect();
         let stop_flag = &self.stop_requested;
 
-        let mut result = select! {
-            res = timeout(conn_timeout, connect_fut) => {
-                match res {
-                    Ok(Ok(auth_res)) => auth_res,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err(anyhow!("Connection handshake timed out")),
-                }
-            }
-            _ = self.cancel_signal.notified() => {
-                info!("[Core] Handshake cancelled by user.");
-                return Ok(());
-            }
-            _ = async {
-                loop {
-                    if stop_flag.load(Ordering::SeqCst) {
-                        break;
+        let mut result = if experimental_refresh {
+            select! {
+                biased;
+                res = timeout(conn_timeout, connect_fut) => {
+                    match res {
+                        Ok(Ok(auth_res)) => auth_res,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => return Err(anyhow!("Connection handshake timed out")),
                     }
-                    sleep(Duration::from_millis(100)).await;
                 }
-            } => {
-                info!("[Core] Handshake cancelled by user.");
-                return Ok(());
+                _ = self.cancel_signal.notified() => {
+                    info!("[Core] Handshake cancelled by user.");
+                    return Ok(());
+                }
+                _ = async {
+                    loop {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                } => {
+                    info!("[Core] Handshake cancelled by user.");
+                    return Ok(());
+                }
+            }
+        } else {
+            select! {
+                res = timeout(conn_timeout, connect_fut) => {
+                    match res {
+                        Ok(Ok(auth_res)) => auth_res,
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => return Err(anyhow!("Connection handshake timed out")),
+                    }
+                }
+                _ = self.cancel_signal.notified() => {
+                    info!("[Core] Handshake cancelled by user.");
+                    return Ok(());
+                }
+                _ = async {
+                    loop {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                } => {
+                    info!("[Core] Handshake cancelled by user.");
+                    return Ok(());
+                }
             }
         };
 
         if self.stop_requested.load(Ordering::SeqCst) {
             info!("[Core] Connection cancelled before configuring tunnel.");
-            if let Some(hook) = result.shutdown_hook.take() {
-                let _ = timeout(Duration::from_millis(800), hook).await;
-            }
-            if let Some(ref endpoint) = result.endpoint {
-                endpoint.close(0u32.into(), b"cancelled");
-            }
+            let has_refresh = result.refresh_drain.is_some();
+            self.abort_connection_attempt(
+                &mut result,
+                b"cancelled",
+                Duration::from_millis(800),
+                has_refresh,
+            )
+            .await;
             return Ok(());
         }
 
         info!("[Core] Authentication successful. Configuring tunnel interface...");
         status("[Core] Authentication successful. Configuring tunnel interface...");
 
-        self.route_manager.backup_routes().await?;
+        if let Err(error) = self.route_manager.backup_routes().await {
+            if result.refresh_drain.is_some() {
+                self.abort_connection_attempt(
+                    &mut result,
+                    b"backup_failed",
+                    Duration::from_millis(800),
+                    true,
+                )
+                .await;
+            }
+            return Err(error);
+        }
 
-        let (server_host, server_port) = server.host_port()?;
+        let (server_host, server_port) = match server.host_port() {
+            Ok(value) => value,
+            Err(error) => {
+                if result.refresh_drain.is_some() {
+                    self.abort_connection_attempt(
+                        &mut result,
+                        b"host_port_failed",
+                        Duration::from_millis(800),
+                        true,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        };
         let mut bypass_ips = Vec::new();
         let mut hosts_to_bypass = vec![(server_host, server_port)];
         for s in &self.config.servers {
@@ -586,11 +675,47 @@ impl AnetClient {
         bypass_ips.sort_unstable();
         bypass_ips.dedup();
 
+        if result.refresh_drain.is_some() && self.stop_requested.load(Ordering::SeqCst) {
+            info!("[Core] Connection cancelled before adding bypass routes.");
+            self.abort_connection_attempt(
+                &mut result,
+                b"cancelled",
+                Duration::from_millis(800),
+                true,
+            )
+            .await;
+            return Ok(());
+        }
+
         for server_ip in &bypass_ips {
+            if result.refresh_drain.is_some() && self.stop_requested.load(Ordering::SeqCst) {
+                info!("[Core] Connection cancelled while adding bypass routes.");
+                self.abort_connection_attempt(
+                    &mut result,
+                    b"cancelled",
+                    Duration::from_millis(800),
+                    true,
+                )
+                .await;
+                return Ok(());
+            }
             let prefix = if server_ip.is_ipv4() { 32 } else { 128 };
-            self.route_manager
+            if let Err(error) = self
+                .route_manager
                 .add_bypass_route(*server_ip, prefix)
-                .await?;
+                .await
+            {
+                if result.refresh_drain.is_some() {
+                    self.abort_connection_attempt(
+                        &mut result,
+                        b"route_failed",
+                        Duration::from_millis(800),
+                        true,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
         }
 
         // Инициализация и синхронизация движка Smart DNS, Geo-Routing и AdBlock (.abc + Local Overrides)
@@ -703,13 +828,13 @@ impl AnetClient {
             for h in aux_aborts.drain(..) {
                 h.abort();
             }
-            if let Some(hook) = result.shutdown_hook.take() {
-                let _ = timeout(Duration::from_millis(800), hook).await;
-            }
-            if let Some(ref endpoint) = result.endpoint {
-                endpoint.close(0u32.into(), b"cancelled");
-            }
-            let _ = self.route_manager.restore_routes().await;
+            self.abort_connection_attempt(
+                &mut result,
+                b"cancelled",
+                Duration::from_millis(800),
+                true,
+            )
+            .await;
             return Ok(());
         }
 
@@ -723,13 +848,13 @@ impl AnetClient {
                 for h in aux_aborts.drain(..) {
                     h.abort();
                 }
-                if let Some(hook) = result.shutdown_hook.take() {
-                    let _ = timeout(Duration::from_millis(1200), hook).await;
-                }
-                if let Some(ref endpoint) = result.endpoint {
-                    endpoint.close(0u32.into(), b"tun_failed");
-                }
-                let _ = self.route_manager.restore_routes().await;
+                self.abort_connection_attempt(
+                    &mut result,
+                    b"tun_failed",
+                    Duration::from_millis(1200),
+                    true,
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -1277,13 +1402,16 @@ impl AnetClient {
                 for h in dns_aborts.lock().unwrap().drain(..) {
                     h.abort();
                 }
-                if let Some(hook) = result.shutdown_hook.take() {
-                    let _ = timeout(Duration::from_millis(1200), hook).await;
-                }
-                if let Some(ref endpoint) = result.endpoint {
-                    endpoint.close(0u32.into(), b"route_failed");
-                }
-                let _ = self.route_manager.restore_routes().await;
+                abort_connection_parts(
+                    self.route_manager.as_ref(),
+                    &mut result.shutdown_hook,
+                    &result.endpoint,
+                    &mut result.refresh_drain,
+                    b"route_failed",
+                    Duration::from_millis(1200),
+                    true,
+                )
+                .await;
                 return Err(e);
             }
 
@@ -1578,6 +1706,7 @@ impl AnetClient {
             dns_aborts,
             iface_name: iface_name.clone(),
             shutdown_hook: result.shutdown_hook,
+            refresh_drain: result.refresh_drain,
         };
 
         if self.stop_requested.load(Ordering::SeqCst) {
@@ -1799,6 +1928,12 @@ impl AnetClient {
             let _ = timeout(Duration::from_millis(100), &mut running.main_task).await;
         }
 
+        // Refresh-маршруты должны быть полностью остановлены до restore_routes: иначе
+        // запоздалый worker может добавить /32 уже после очистки (см. WS-DNS).
+        if let Some(drain) = running.refresh_drain.take() {
+            drain.await;
+        }
+
         let _ = self.dns_manager.restore_dns(&running.iface_name);
         let _ = self.route_manager.restore_routes().await;
     }
@@ -1824,6 +1959,9 @@ impl AnetClient {
             let mut state = self.session.lock().unwrap();
             state.take()
         };
+        let had_session = session.is_some();
+        let wait_for_experimental_cleanup =
+            !had_session && self.experimental_refresh_active.load(Ordering::SeqCst);
 
         if let Some(running) = session {
             info!("[Core] Stopping VPN...");
@@ -1838,18 +1976,32 @@ impl AnetClient {
             info!("[Core] Stopping VPN (cancelling active connection attempt)...");
             status("[Core] Stopping VPN...");
             client_state(ClientState::Stopping, "Stopping VPN", None);
-            let _ = self.route_manager.restore_routes().await;
+            if !wait_for_experimental_cleanup {
+                let _ = self.route_manager.restore_routes().await;
+            }
         } else {
             info!("[Core] VPN Stopped (no active session).");
         }
 
-        let wait_start = Instant::now();
-        while self.is_active.load(Ordering::SeqCst)
-            && wait_start.elapsed() < Duration::from_millis(800)
-        {
-            select! {
-                _ = self.active_finished_notify.notified() => {}
-                _ = sleep(Duration::from_millis(25)) => {}
+        if wait_for_experimental_cleanup {
+            // Experimental refresh cleanup выполняется внутри connect_and_run.
+            // Дожидаемся его, чтобы не вернуть управление до drain/restore.
+            while self.is_active.load(Ordering::SeqCst) {
+                select! {
+                    _ = self.active_finished_notify.notified() => {}
+                    _ = sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        } else {
+            // Legacy/другие транспорты сохраняют прежнее ограничение 800 мс.
+            let wait_start = Instant::now();
+            while self.is_active.load(Ordering::SeqCst)
+                && wait_start.elapsed() < Duration::from_millis(800)
+            {
+                select! {
+                    _ = self.active_finished_notify.notified() => {}
+                    _ = sleep(Duration::from_millis(25)) => {}
+                }
             }
         }
 
@@ -1858,6 +2010,37 @@ impl AnetClient {
         ConnectivityMonitor::set_vpn_connected(false);
         client_state(ClientState::Stopped, "VPN stopped", None);
         Ok(())
+    }
+}
+
+struct ExperimentalRefreshGuard<'a>(&'a AtomicBool);
+
+impl Drop for ExperimentalRefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn abort_connection_parts(
+    route_manager: &dyn RouteManager,
+    shutdown_hook: &mut Option<ShutdownHook>,
+    endpoint: &Option<Endpoint>,
+    refresh_drain: &mut Option<ShutdownHook>,
+    close_reason: &[u8],
+    shutdown_timeout: Duration,
+    restore_routes: bool,
+) {
+    if let Some(hook) = shutdown_hook.take() {
+        let _ = timeout(shutdown_timeout, hook).await;
+    }
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0u32.into(), close_reason);
+    }
+    if let Some(drain) = refresh_drain.take() {
+        drain.await;
+    }
+    if restore_routes {
+        let _ = route_manager.restore_routes().await;
     }
 }
 
@@ -1926,6 +2109,72 @@ mod tests {
             Ok(())
         }
         async fn restore_routes(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingRouteManager {
+        restore_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RouteManager for CountingRouteManager {
+        async fn backup_routes(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn add_bypass_route(&self, _target: IpAddr, _prefix: u8) -> Result<()> {
+            Ok(())
+        }
+        async fn set_default_route(&self, _gateway: &str, _interface_name: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn add_specific_route(
+            &self,
+            _target: IpAddr,
+            _prefix: u8,
+            _gateway: &str,
+            _interface_name: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn restore_routes(&self) -> Result<()> {
+            self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct DrainOrderRouteManager {
+        drain_done: Arc<AtomicBool>,
+        restore_calls: Arc<AtomicUsize>,
+        restore_after_drain: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RouteManager for DrainOrderRouteManager {
+        async fn backup_routes(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn add_bypass_route(&self, _target: IpAddr, _prefix: u8) -> Result<()> {
+            Ok(())
+        }
+        async fn set_default_route(&self, _gateway: &str, _interface_name: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn add_specific_route(
+            &self,
+            _target: IpAddr,
+            _prefix: u8,
+            _gateway: &str,
+            _interface_name: &str,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn restore_routes(&self) -> Result<()> {
+            self.restore_calls.fetch_add(1, Ordering::SeqCst);
+            self.restore_after_drain.store(
+                self.drain_done.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
             Ok(())
         }
     }
@@ -2042,6 +2291,102 @@ mod tests {
 
         let _ = server_task.await;
     }
+
+    #[tokio::test]
+    async fn stop_without_registered_session_waits_and_does_not_restore_early() {
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let route_manager = CountingRouteManager {
+            restore_calls: restore_calls.clone(),
+        };
+        let client = Arc::new(AnetClient::new(
+            CoreConfig::default(),
+            Box::new(DummyTunFactory),
+            Box::new(route_manager),
+        ));
+        client.is_active.store(true, Ordering::SeqCst);
+        client
+            .experimental_refresh_active
+            .store(true, Ordering::SeqCst);
+
+        let stop_client = client.clone();
+        let stop_task = spawn(async move { stop_client.stop().await });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!stop_task.is_finished());
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+
+        client.is_active.store(false, Ordering::SeqCst);
+        client.active_finished_notify.notify_waiters();
+        timeout(Duration::from_secs(1), stop_task)
+            .await
+            .expect("stop did not finish")
+            .expect("stop task panicked")
+            .expect("stop returned error");
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_legacy_without_session_still_restores_early() {
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let route_manager = CountingRouteManager {
+            restore_calls: restore_calls.clone(),
+        };
+        let client = Arc::new(AnetClient::new(
+            CoreConfig::default(),
+            Box::new(DummyTunFactory),
+            Box::new(route_manager),
+        ));
+        client.is_active.store(true, Ordering::SeqCst);
+        assert!(!client
+            .experimental_refresh_active
+            .load(Ordering::SeqCst));
+
+        let stop_client = client.clone();
+        let stop_task = spawn(async move { stop_client.stop().await });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!stop_task.is_finished());
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+
+        client.is_active.store(false, Ordering::SeqCst);
+        client.active_finished_notify.notify_waiters();
+        timeout(Duration::from_secs(1), stop_task)
+            .await
+            .expect("stop did not finish")
+            .expect("stop task panicked")
+            .expect("stop returned error");
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn abort_connection_parts_waits_for_drain_before_route_restore() {
+        let drain_done = Arc::new(AtomicBool::new(false));
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let restore_after_drain = Arc::new(AtomicBool::new(false));
+        let route_manager = DrainOrderRouteManager {
+            drain_done: drain_done.clone(),
+            restore_calls: restore_calls.clone(),
+            restore_after_drain: restore_after_drain.clone(),
+        };
+        let mut shutdown_hook: Option<ShutdownHook> = None;
+        let endpoint: Option<Endpoint> = None;
+        let drain_done_for_future = drain_done.clone();
+        let mut refresh_drain: Option<ShutdownHook> = Some(Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drain_done_for_future.store(true, Ordering::SeqCst);
+        }));
+
+        abort_connection_parts(
+            &route_manager,
+            &mut shutdown_hook,
+            &endpoint,
+            &mut refresh_drain,
+            b"test",
+            Duration::from_millis(800),
+            true,
+        )
+        .await;
+
+        assert!(refresh_drain.is_none());
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+        assert!(restore_after_drain.load(Ordering::SeqCst));
+    }
 }
-
-

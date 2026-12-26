@@ -157,6 +157,7 @@ impl ClientTransport for QuicTransport {
             bypass_ips: Vec::new(),
             effective_mode: None,
             shutdown_hook: None,
+            refresh_drain: None,
         })
     }
 }

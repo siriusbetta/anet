@@ -1848,6 +1848,7 @@ impl ClientTransport for ImapTransport {
             bypass_ips,
             effective_mode: Some("IMAP".to_string()),
             shutdown_hook: Some(shutdown_hook),
+            refresh_drain: None,
         })
     }
 }

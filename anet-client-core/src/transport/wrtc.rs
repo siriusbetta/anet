@@ -1860,6 +1860,7 @@ impl ClientTransport for WrtcTransport {
             bypass_ips,
             effective_mode,
             shutdown_hook: Some(shutdown_hook),
+            refresh_drain: None,
         })
     }
 }

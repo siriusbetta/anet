@@ -1,6 +1,10 @@
+use super::dns_refresh::{supports_configured_dns, RefreshController};
 use super::{ClientTransport, ConnectionResult};
 use crate::auth::{AuthChannel, AuthDenyError, AuthHandler};
-use crate::config::{CoreConfig, ServerConfig, WebSocketConfig as ClientWsConfig};
+use crate::config::{
+    CoreConfig, PerAppMode, ServerConfig, TransportMode, WebSocketConfig as ClientWsConfig,
+};
+use crate::traits::RouteManager;
 use anet_common::consts::{CLIENT_SEQUENCE_START, WS_MUX_ACK_MAGIC, WS_MUX_BIND_MAGIC};
 use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
@@ -12,6 +16,7 @@ use anet_common::transport::{
 };
 use anet_common::transport_trait::VpnStream;
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{Sink, SinkExt, StreamExt};
@@ -99,12 +104,74 @@ impl AuthChannel for WebSocketAuthChannel {
 pub struct WebSocketTransport {
     config: CoreConfig,
     server: ServerConfig,
+    route_manager: Arc<dyn RouteManager>,
 }
 
 impl WebSocketTransport {
-    pub fn new(config: CoreConfig, server: ServerConfig) -> Self {
-        Self { config, server }
+    pub fn new(
+        config: CoreConfig,
+        server: ServerConfig,
+        route_manager: Arc<dyn RouteManager>,
+    ) -> Self {
+        Self {
+            config,
+            server,
+            route_manager,
+        }
     }
+
+    fn dns_refresh_disabled_reason(&self, host: &str) -> Option<&'static str> {
+        dns_refresh_disabled_reason_for(&self.config, host)
+    }
+}
+
+fn dns_refresh_disabled_reason_for(
+    config: &CoreConfig,
+    host: &str,
+) -> Option<&'static str> {
+    if !cfg!(target_os = "windows") {
+        return Some("Windows-only feature");
+    }
+    if config.main.manual_routing {
+        return Some("manual_routing is enabled");
+    }
+    if per_app_requested(config) {
+        return Some("per-app mode is active");
+    }
+    if !config.main.route_for.is_empty() {
+        return Some("split-tunnel route_for is configured");
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Some("WebSocket endpoint is a literal IP");
+    }
+    if !supports_configured_dns(&config.main.dns_server_list) {
+        return Some("no IPv4 DNS servers are configured");
+    }
+    None
+}
+
+/// Тот же gate, что использует WebSocketTransport::connect. Нужен клиенту,
+/// чтобы не распространять experimental lifecycle на legacy/другие транспорты.
+pub(crate) fn dns_refresh_enabled_for(
+    config: &CoreConfig,
+    server: &ServerConfig,
+) -> bool {
+    if !config.websocket.dns_refresh {
+        return false;
+    }
+    if !matches!(server.mode(), Ok(TransportMode::Websocket)) {
+        return false;
+    }
+    let Ok((host, _port)) = server.host_port() else {
+        return false;
+    };
+    dns_refresh_disabled_reason_for(config, &host).is_none()
+}
+
+fn per_app_requested(config: &CoreConfig) -> bool {
+    cfg!(all(windows, feature = "per-app"))
+        && config.main.per_app_mode != PerAppMode::All
+        && !(config.main.per_app_mode == PerAppMode::Include && config.main.per_app.is_empty())
 }
 
 struct PoolGeneration {
@@ -173,10 +240,17 @@ impl std::fmt::Display for MuxBindError {
     }
 }
 
-struct PinnedTargets {
-    endpoint_label: String,
+struct TargetSnapshot {
+    epoch: u64,
     addrs: Vec<SocketAddr>,
+}
+
+pub(super) struct PinnedTargets {
+    endpoint_label: String,
+    addrs: ArcSwap<TargetSnapshot>,
     cursor: AtomicUsize,
+    target_epoch: watch::Sender<u64>,
+    publish_lock: StdMutex<()>,
 }
 
 impl PinnedTargets {
@@ -221,14 +295,29 @@ impl PinnedTargets {
 
         Ok(Arc::new(Self {
             endpoint_label,
-            addrs,
+            addrs: ArcSwap::from_pointee(TargetSnapshot { epoch: 0, addrs }),
             cursor: AtomicUsize::new(0),
+            target_epoch: watch::channel(0u64).0,
+            publish_lock: StdMutex::new(()),
         }))
     }
 
-    fn bypass_ips(&self) -> Vec<IpAddr> {
-        let mut ips = Vec::with_capacity(self.addrs.len());
-        for sa in &self.addrs {
+    pub(super) fn current_addrs(&self) -> Arc<Vec<SocketAddr>> {
+        Arc::new(self.addrs.load_full().addrs.clone())
+    }
+
+    pub(super) fn subscribe_target_epoch(&self) -> watch::Receiver<u64> {
+        self.target_epoch.subscribe()
+    }
+
+    pub(super) fn current_target_epoch(&self) -> u64 {
+        self.addrs.load_full().epoch
+    }
+
+    pub(super) fn bypass_ips(&self) -> Vec<IpAddr> {
+        let addrs = self.current_addrs();
+        let mut ips = Vec::with_capacity(addrs.len());
+        for sa in addrs.iter() {
             let ip = sa.ip();
             if !ips.contains(&ip) {
                 ips.push(ip);
@@ -237,52 +326,158 @@ impl PinnedTargets {
         ips
     }
 
-    async fn connect_tcp(&self, max_timeout: Duration) -> Result<(TcpStream, IpAddr)> {
-        let len = self.addrs.len();
-        anyhow::ensure!(
-            len > 0,
-            "no pinned IP addresses for WebSocket endpoint {}",
-            self.endpoint_label
-        );
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % len;
+    /// Публикует новый отсортированный снимок и возвращает новое поколение, если набор изменился.
+    pub(super) fn publish_addrs(&self, mut addrs: Vec<SocketAddr>) -> Option<u64> {
+        let _publish_guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        addrs.sort_unstable();
+        addrs.dedup();
+
+        let current_snapshot = self.addrs.load_full();
+        let mut current = current_snapshot.addrs.clone();
+        current.sort_unstable();
+        current.dedup();
+        if current == addrs {
+            return None;
+        }
+
+        let next_epoch = current_snapshot.epoch.wrapping_add(1);
+        self.addrs.store(Arc::new(TargetSnapshot {
+            epoch: next_epoch,
+            addrs,
+        }));
+        self.target_epoch.send_modify(|epoch| *epoch = next_epoch);
+        Some(next_epoch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(endpoint_label: &str, addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            endpoint_label: endpoint_label.to_string(),
+            addrs: ArcSwap::from_pointee(TargetSnapshot { epoch: 0, addrs }),
+            cursor: AtomicUsize::new(0),
+            target_epoch: watch::channel(0u64).0,
+            publish_lock: StdMutex::new(()),
+        }
+    }
+
+    async fn connect_tcp(
+        &self,
+        max_timeout: Duration,
+        cancel_on_target_change: bool,
+    ) -> Result<(TcpStream, IpAddr)> {
         let deadline = Instant::now() + max_timeout;
         let mut last_err: Option<anyhow::Error> = None;
+        let mut target_epoch_rx = self.subscribe_target_epoch();
+        let mut current_snapshot = self.addrs.load_full();
+        let mut addrs = current_snapshot.addrs.clone();
 
-        for offset in 0..len {
-            let now = Instant::now();
-            if now >= deadline {
+        'restart: loop {
+            if cancel_on_target_change && target_epoch_rx.has_changed().unwrap_or(false) {
+                let _ = target_epoch_rx.borrow_and_update();
+                let latest = self.addrs.load_full();
+                if latest.epoch != current_snapshot.epoch {
+                    current_snapshot = latest;
+                    addrs = current_snapshot.addrs.clone();
+                }
+            }
+            if Instant::now() >= deadline {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let addr = self.addrs[(start + offset) % len];
-            let attempt_dur = if offset + 1 == len {
-                remaining
-            } else {
-                (max_timeout / (len as u32))
-                    .clamp(Duration::from_secs(2), Duration::from_secs(5))
-                    .min(remaining)
-            };
+            let len = addrs.len();
+            if len == 0 {
+                break;
+            }
 
-            match tokio::time::timeout(attempt_dur, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => {
-                    let peer_ip = stream
-                        .peer_addr()
-                        .ok()
-                        .map(|sa| sa.ip())
-                        .unwrap_or_else(|| addr.ip());
-                    return Ok((stream, peer_ip));
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % len;
+
+            for offset in 0..len {
+                if cancel_on_target_change && target_epoch_rx.has_changed().unwrap_or(false) {
+                    let _ = target_epoch_rx.borrow_and_update();
+                    let latest = self.addrs.load_full();
+                    if latest.epoch != current_snapshot.epoch {
+                        current_snapshot = latest;
+                        addrs = current_snapshot.addrs.clone();
+                        if addrs.is_empty() {
+                            break 'restart;
+                        }
+                        debug!(
+                            "[WS-DNS] target epoch changed; reloading {} pinned targets",
+                            addrs.len()
+                        );
+                        continue 'restart;
+                    }
                 }
-                Ok(Err(e)) => {
-                    last_err = Some(
-                        anyhow::Error::new(e)
-                            .context(format!("TCP connect to {addr} failed")),
-                    );
+
+                let now = Instant::now();
+                if now >= deadline {
+                    break 'restart;
                 }
-                Err(_) => {
-                    last_err = Some(anyhow::anyhow!(
-                        "TCP connect to {addr} timed out after {}ms",
-                        attempt_dur.as_millis()
-                    ));
+                let remaining = deadline.saturating_duration_since(now);
+                let addr = addrs[(start + offset) % len];
+                let attempt_dur = if offset + 1 == len {
+                    remaining
+                } else {
+                    (max_timeout / (len as u32))
+                        .clamp(Duration::from_secs(2), Duration::from_secs(5))
+                        .min(remaining)
+                };
+
+                let attempt = tokio::time::timeout(attempt_dur, TcpStream::connect(addr));
+                let result = if cancel_on_target_change {
+                    tokio::pin!(attempt);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = target_epoch_rx.changed() => {
+                                let _ = target_epoch_rx.borrow_and_update();
+                                let latest = self.addrs.load_full();
+                                if latest.epoch != current_snapshot.epoch {
+                                    current_snapshot = latest;
+                                    addrs = current_snapshot.addrs.clone();
+                                    if addrs.is_empty() {
+                                        break 'restart;
+                                    }
+                                    debug!(
+                                        "[WS-DNS] target epoch changed during TCP connect; restarting with {} targets",
+                                        addrs.len()
+                                    );
+                                    continue 'restart;
+                                }
+                                // Уведомление относится к уже загруженному снимку:
+                                // продолжаем ту же TCP-попытку без сброса таймера.
+                                continue;
+                            }
+                            result = &mut attempt => break result,
+                        }
+                    }
+                } else {
+                    attempt.await
+                };
+
+                match result {
+                    Ok(Ok(stream)) => {
+                        let peer_ip = stream
+                            .peer_addr()
+                            .ok()
+                            .map(|sa| sa.ip())
+                            .unwrap_or_else(|| addr.ip());
+                        return Ok((stream, peer_ip));
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(
+                            anyhow::Error::new(e)
+                                .context(format!("TCP connect to {addr} failed")),
+                        );
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow::anyhow!(
+                            "TCP connect to {addr} timed out after {}ms",
+                            attempt_dur.as_millis()
+                        ));
+                    }
                 }
             }
         }
@@ -336,7 +531,9 @@ async fn open_ws_socket(
             .max_message_size(Some(max_msg_size))
             .max_frame_size(Some(max_msg_size));
 
-        let (tcp_stream, peer_ip) = targets.connect_tcp(handshake_timeout).await?;
+        let (tcp_stream, peer_ip) = targets
+            .connect_tcp(handshake_timeout, ws_cfg.dns_refresh)
+            .await?;
         tcp_stream.set_nodelay(true)?;
 
         let scheme = server
@@ -966,6 +1163,7 @@ async fn run_slot_worker(
     config: CoreConfig,
     server: ServerConfig,
     targets: Arc<PinnedTargets>,
+    refresh: Option<Arc<RefreshController>>,
     browser_profile: BrowserProfile,
     expected_ip: String,
     expected_gateway: String,
@@ -1088,6 +1286,7 @@ async fn run_slot_worker(
                         &expected_gateway,
                         &cur_gen.session_id,
                         &mut global_stop_rx,
+                        refresh.as_ref(),
                     )
                     .await
                     {
@@ -1149,6 +1348,7 @@ async fn run_slot_worker(
                 &expected_gateway,
                 &cur_gen.session_id,
                 &mut global_stop_rx,
+                refresh.as_ref(),
             )
             .await
             {
@@ -1253,14 +1453,76 @@ async fn reconnect_astp_session(
     expected_gateway: &str,
     logical_session_id: &str,
     global_stop_rx: &mut watch::Receiver<bool>,
+    refresh: Option<&Arc<RefreshController>>,
+) -> Option<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32])> {
+    let _refresh_receiver = refresh.and_then(|controller| controller.request());
+    let mut result = reconnect_astp_session_loop(
+        config,
+        server,
+        targets,
+        browser_profile,
+        expected_ip,
+        expected_gateway,
+        logical_session_id,
+        global_stop_rx,
+        refresh,
+    )
+    .await;
+    if let Some(controller) = refresh {
+        controller.cancel();
+    }
+    // Ожидание остановки worker/системных операций вынесено из reauth_lock в
+    // lifecycle cleanup транспорта: сетевой дедлайн не зависит от blocking syscall.
+    if refresh
+        .map(|controller| controller.anchor_invalid())
+        .unwrap_or(false)
+    {
+        if let Some((mut socket, _, _)) = result.take() {
+            close_browser_session(&mut socket, &config.websocket).await;
+        }
+        warn!("[WS-DNS] physical anchor invalid; forcing full reconnect");
+        return None;
+    }
+    result
+}
+
+async fn reconnect_astp_session_loop(
+    config: &CoreConfig,
+    server: &ServerConfig,
+    targets: &PinnedTargets,
+    browser_profile: &BrowserProfile,
+    expected_ip: &str,
+    expected_gateway: &str,
+    logical_session_id: &str,
+    global_stop_rx: &mut watch::Receiver<bool>,
+    refresh: Option<&Arc<RefreshController>>,
 ) -> Option<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32])> {
     let ws_cfg = &config.websocket;
     let deadline = Instant::now() + ws_cfg.effective_reconnect_timeout(server.timeout_secs);
-    let attempt_timeout = ws_cfg.handshake_timeout();
     while Instant::now() < deadline {
         if *global_stop_rx.borrow() {
             return None;
         }
+        if refresh
+            .map(|controller| controller.fallback_required())
+            .unwrap_or(false)
+        {
+            warn!("[WS-DNS] full reconnect required; stopping internal reconnect");
+            return None;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // Ограничение попытки остатком дедлайна — только при активном experimental mode.
+        // При выключенном флаге/отсутствии refresh-worker сохраняется цикл e371533.
+        let attempt_timeout = if refresh.is_some() {
+            ws_cfg.handshake_timeout().min(remaining)
+        } else {
+            ws_cfg.handshake_timeout()
+        };
+
         let attempt = tokio::select! {
             biased;
             _ = global_stop_rx.changed() => return None,
@@ -1278,6 +1540,16 @@ async fn reconnect_astp_session(
 
         match attempt {
             Ok(Ok(mut candidate)) => {
+                if refresh
+                    .map(|controller| controller.anchor_invalid())
+                    .unwrap_or(false)
+                {
+                    close_browser_session(&mut candidate.0, ws_cfg).await;
+                    warn!(
+                        "[WS-DNS] physical anchor became invalid; refusing successful reconnect candidate"
+                    );
+                    return None;
+                }
                 if candidate.1.ip == expected_ip && candidate.1.gateway == expected_gateway {
                     return Some((candidate.0, candidate.1, candidate.2));
                 }
@@ -1301,6 +1573,14 @@ async fn reconnect_astp_session(
             Err(_) => warn!("[WebSocket] Planned reconnect attempt timed out"),
         }
 
+        if refresh
+            .map(|controller| controller.fallback_required())
+            .unwrap_or(false)
+        {
+            warn!("[WS-DNS] full reconnect required after failed internal attempt");
+            return None;
+        }
+
         let delay = ws_cfg.random_reconnect_retry_delay();
         tokio::select! {
             biased;
@@ -1320,9 +1600,11 @@ impl ClientTransport for WebSocketTransport {
 
         let targets = PinnedTargets::resolve(&self.server).await?;
         let bypass_ips = targets.bypass_ips();
+        let initial_addrs = targets.current_addrs();
         info!(
             "[WS] Resolved {} -> pinned targets {:?}",
-            targets.endpoint_label, targets.addrs
+            targets.endpoint_label,
+            initial_addrs.as_ref()
         );
 
         let (initial_socket, auth_response, initial_key, remote_ip) = connect_authenticated(
@@ -1342,6 +1624,39 @@ impl ClientTransport for WebSocketTransport {
         let expected_ip = auth_response.ip.clone();
         let expected_gateway = auth_response.gateway.clone();
         let logical_session_id = auth_response.session_id.clone();
+
+        let mut refresh_controller: Option<Arc<RefreshController>> = None;
+        if self.config.websocket.dns_refresh {
+            let (host, port) = self.server.host_port()?;
+            if let Some(reason) = self.dns_refresh_disabled_reason(&host) {
+                info!("[WS-DNS] disabled: {}", reason);
+            } else {
+                match self.route_manager.open_dynamic_bypass_lease().await {
+                    Ok(Some(lease)) => {
+                        refresh_controller = Some(RefreshController::new(
+                            Arc::new(self.config.clone()),
+                            self.server.clone(),
+                            port,
+                            targets.clone(),
+                            self.route_manager.clone(),
+                            lease,
+                        ));
+                        info!(
+                            "[WS-DNS] enabled for Windows full-tunnel IPv4 refresh (lease {})",
+                            lease
+                        );
+                    }
+                    Ok(None) => {
+                        info!("[WS-DNS] disabled: route manager does not provide a dynamic bypass lease");
+                    }
+                    Err(error) => {
+                        warn!(
+                            "[WS-DNS] disabled: failed to open dynamic bypass lease: {error:#}"
+                        );
+                    }
+                }
+            }
+        }
 
         info!(
             "[WS] Connected session {} (IP: {}, pool_size: {})",
@@ -1406,6 +1721,7 @@ impl ClientTransport for WebSocketTransport {
                 self.config.clone(),
                 self.server.clone(),
                 targets.clone(),
+                refresh_controller.clone(),
                 browser_profile.clone(),
                 expected_ip.clone(),
                 expected_gateway.clone(),
@@ -1430,13 +1746,25 @@ impl ClientTransport for WebSocketTransport {
         });
 
         let supervisor_abort = supervisor_task.abort_handle();
+        let refresh_for_shutdown = refresh_controller.clone();
         let shutdown_hook: super::ShutdownHook = Box::pin(async move {
+            if let Some(controller) = refresh_for_shutdown {
+                controller.signal_shutdown();
+            }
             let _ = global_stop_tx.send(true);
             supervisor_abort.abort();
             for handle in shutdown_handles {
                 handle.abort();
             }
         });
+        let refresh_drain: Option<super::ShutdownHook> =
+            refresh_controller.as_ref().map(|controller| {
+                let controller = controller.clone();
+                let drain: super::ShutdownHook = Box::pin(async move {
+                    controller.shutdown_and_wait().await;
+                });
+                drain
+            });
 
         Ok(ConnectionResult {
             auth_response,
@@ -1448,6 +1776,7 @@ impl ClientTransport for WebSocketTransport {
             bypass_ips,
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
+            refresh_drain,
         })
     }
 }

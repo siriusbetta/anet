@@ -1624,6 +1624,7 @@ impl ClientTransport for AHttpTransport {
             bypass_ips: Vec::new(),
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
+            refresh_drain: None,
         })
     }
 }

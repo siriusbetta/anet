@@ -1,4 +1,5 @@
 pub(crate) mod factory;
+mod dns_refresh;
 pub(crate) mod quic;
 pub(crate) mod ssh;
 pub(crate) mod vnc;
@@ -29,6 +30,8 @@ pub struct ConnectionResult {
     pub bypass_ips: Vec<std::net::IpAddr>,
     pub effective_mode: Option<String>,
     pub shutdown_hook: Option<ShutdownHook>,
+    /// Await до `restore_routes`: гарантирует, что refresh не добавит маршрут после очистки.
+    pub refresh_drain: Option<ShutdownHook>,
 }
 
 #[async_trait]
