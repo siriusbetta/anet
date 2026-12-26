@@ -439,8 +439,8 @@ pub mod desktop {
             }
             Ok((
                 row.Metric,
-                row.Connected != 0,
-                row.DisableDefaultRoutes == 0,
+                row.Connected,
+                !row.DisableDefaultRoutes,
             ))
         }
 

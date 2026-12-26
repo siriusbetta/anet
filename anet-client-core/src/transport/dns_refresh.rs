@@ -4,6 +4,8 @@ use crate::traits::{
     BypassRouteOutcome, DynamicBypassLease, LiveBypassAnchor, RouteManager,
 };
 use anyhow::{bail, Result};
+#[cfg(target_os = "windows")]
+use anyhow::Context;
 use hickory_resolver::config::{
     LookupIpStrategy, NameServerConfigGroup, ResolveHosts, ResolverConfig, ResolverOpts,
 };
@@ -893,7 +895,7 @@ mod windows_dns {
         let optval = ifindex.to_be();
         let rc = unsafe {
             setsockopt(
-                socket,
+                socket as usize,
                 IPPROTO_IP,
                 IP_UNICAST_IF,
                 std::ptr::from_ref(&optval).cast(),
