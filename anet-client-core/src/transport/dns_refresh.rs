@@ -1194,7 +1194,7 @@ mod tests {
         let old = ipv4(192, 0, 2, 10);
         let new = ipv4(203, 0, 113, 1);
         let targets = targets(&[old]);
-        let mut epoch_rx = targets.subscribe_target_epoch();
+        let epoch_rx = targets.subscribe_target_epoch();
 
         let epoch = targets.publish_addrs(vec![addr(new), addr(old)]).unwrap();
         assert_eq!(targets.current_target_epoch(), epoch);

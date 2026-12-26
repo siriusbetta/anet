@@ -1142,7 +1142,7 @@ pub mod desktop {
             assert!(!conflict.exact);
             assert!(conflict.conflict);
 
-            let both = match_route_table(&desired, &[desired, different_gateway]);
+            let both = match_route_table(&desired, &[desired.clone(), different_gateway]);
             assert!(both.exact);
             assert!(both.conflict);
         }
