@@ -859,6 +859,22 @@ impl AnetClient {
             }
         };
 
+        // TUN уже создан, поэтому фиксируем его точную identity до настройки
+        // маршрутов. Live-refresh до этой регистрации отклоняется специальным
+        // TunIdentityNotReady и не выбирает anchor/не публикует targets.
+        if let Some(lease) = result.refresh_lease {
+            if let Err(error) = self
+                .route_manager
+                .register_dynamic_bypass_tun_identity(lease, &iface_name)
+                .await
+            {
+                warn!(
+                    "[WS-DNS] failed to register own TUN identity for lease {}: {error:#}; experimental DNS refresh is disabled for this session",
+                    lease
+                );
+            }
+        }
+
         #[cfg(all(windows, feature = "per-app"))]
         if let Some(ref filter) = _app_filter {
             // 1. IP адреса серверов и контрольных точек

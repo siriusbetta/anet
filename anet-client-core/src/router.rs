@@ -8,6 +8,8 @@ pub mod desktop {
     use crate::traits::{
         BypassRouteRegistration, DynamicBypassLease, LiveBypassAnchor, RouteManager,
     };
+    #[cfg(any(target_os = "windows", test))]
+    use crate::traits::TunIdentityNotReady;
     #[cfg(target_os = "windows")]
     use crate::traits::BypassRouteOutcome;
     use crate::events::{status, warn, err};
@@ -20,7 +22,7 @@ pub mod desktop {
     use std::io::ErrorKind;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
     use tokio::sync::{Mutex, watch};
 
@@ -103,17 +105,35 @@ pub mod desktop {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TunIdentity {
+        ifindex: u32,
+        luid: u64,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct LeaseTunIdentity {
+        lease: DynamicBypassLease,
+        identity: TunIdentity,
+    }
+
     #[derive(Default)]
     struct DynamicBypassGate {
         active: AtomicU64,
         pending: AtomicU64,
         next: AtomicU64,
+        owned_tun: StdMutex<Option<LeaseTunIdentity>>,
     }
 
     impl DynamicBypassGate {
         fn invalidate(&self) {
+            let mut owned_tun = self
+                .owned_tun
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.active.store(0, Ordering::SeqCst);
             self.pending.store(0, Ordering::SeqCst);
+            *owned_tun = None;
         }
 
         fn allocate_pending(&self) -> DynamicBypassLease {
@@ -155,11 +175,66 @@ pub mod desktop {
             lease != 0 && self.active.load(Ordering::SeqCst) == lease
         }
 
+        /// Сохранить identity только для активного lease. Identity неизменяема
+        /// в рамках одного lease: повторная регистрация той же identity
+        /// идемпотентна, отличающаяся identity отклоняется. Устаревший handle
+        /// старого lease не может изменить identity нового lease.
+        #[cfg(any(target_os = "windows", test))]
+        fn register_tun_identity(
+            &self,
+            lease: DynamicBypassLease,
+            identity: TunIdentity,
+        ) -> std::result::Result<bool, &'static str> {
+            if lease == 0 || identity.ifindex == 0 || identity.luid == 0 {
+                return Err("invalid TUN identity or lease");
+            }
+            let mut owned_tun = self
+                .owned_tun
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.is_active(lease) {
+                return Err("lease is not active");
+            }
+            match *owned_tun {
+                Some(binding) if binding.lease == lease && binding.identity == identity => {
+                    return Ok(false);
+                }
+                Some(binding) if binding.lease == lease => {
+                    return Err("a different TUN identity is already registered for this lease");
+                }
+                Some(_) => {
+                    return Err("TUN identity is already bound to another lease");
+                }
+                None => {}
+            }
+            *owned_tun = Some(LeaseTunIdentity { lease, identity });
+            Ok(true)
+        }
+
+        #[cfg(any(target_os = "windows", test))]
+        fn tun_identity(&self, lease: DynamicBypassLease) -> Option<TunIdentity> {
+            let owned_tun = self
+                .owned_tun
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.is_active(lease) {
+                return None;
+            }
+            match *owned_tun {
+                Some(binding) if binding.lease == lease => Some(binding.identity),
+                _ => None,
+            }
+        }
+
         /// Закрыть только указанный lease. Более новый lease не затрагивается.
         fn close(&self, lease: DynamicBypassLease) -> bool {
             if lease == 0 {
                 return false;
             }
+            let mut owned_tun = self
+                .owned_tun
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let active = self
                 .active
                 .compare_exchange(lease, 0, Ordering::SeqCst, Ordering::SeqCst)
@@ -168,6 +243,11 @@ pub mod desktop {
                 .pending
                 .compare_exchange(lease, 0, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok();
+            if (active || pending)
+                && matches!(*owned_tun, Some(binding) if binding.lease == lease)
+            {
+                *owned_tun = None;
+            }
             active || pending
         }
     }
@@ -249,6 +329,35 @@ pub mod desktop {
         None
     }
 
+    fn is_owned_tun(
+        ifindex: Option<u32>,
+        luid: Option<u64>,
+        owned_tun: TunIdentity,
+    ) -> bool {
+        ifindex == Some(owned_tun.ifindex) && luid == Some(owned_tun.luid)
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn unique_interface_index_by_name<'a, I>(
+        name: &str,
+        interfaces: I,
+    ) -> Result<u32>
+    where
+        I: IntoIterator<Item = (u32, &'a str, Option<&'a str>)>,
+    {
+        let matches = interfaces
+            .into_iter()
+            .filter_map(|(index, if_name, friendly)| {
+                (if_name == name || friendly == Some(name)).then_some(index)
+            })
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [index] => Ok(*index),
+            [] => anyhow::bail!("Interface '{}' not found", name),
+            _ => anyhow::bail!("Interface name '{}' is ambiguous", name),
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct AnchorCandidate {
         destination: IpAddr,
@@ -289,10 +398,16 @@ pub mod desktop {
 
     fn select_unique_ipv4_default(
         candidates: &[AnchorCandidate],
+        owned_tun: Option<TunIdentity>,
     ) -> Result<LiveBypassAnchor> {
         let mut best: Option<(u64, LiveBypassAnchor)> = None;
         let mut best_count = 0usize;
         for candidate in candidates {
+            if let Some(owned_tun) = owned_tun {
+                if is_owned_tun(candidate.ifindex, candidate.luid, owned_tun) {
+                    continue;
+                }
+            }
             if !candidate.is_eligible_ipv4_default() {
                 continue;
             }
@@ -327,6 +442,25 @@ pub mod desktop {
         }
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    fn ensure_live_anchor_matches(
+        expected: LiveBypassAnchor,
+        current: LiveBypassAnchor,
+    ) -> Result<()> {
+        if current != expected {
+            anyhow::bail!(
+                "physical route anchor changed: expected gateway {} / ifindex {} / luid {:?}, current gateway {} / ifindex {} / luid {:?}",
+                expected.gateway,
+                expected.ifindex,
+                expected.luid,
+                current.gateway,
+                current.ifindex,
+                current.luid
+            );
+        }
+        Ok(())
+    }
+
     pub struct DesktopRouteManager {
         handle: Arc<Handle>,
         state: Arc<Mutex<RouteState>>,
@@ -352,6 +486,17 @@ pub mod desktop {
                 .find(|i| i.name == name || i.friendly_name.as_deref() == Some(name))
                 .context(format!("Interface '{}' not found", name))?;
             Ok(iface.index)
+        }
+
+        #[cfg(target_os = "windows")]
+        fn get_unique_iface_index(name: &str) -> Result<u32> {
+            let interfaces = netdev::get_interfaces();
+            unique_interface_index_by_name(
+                name,
+                interfaces.iter().map(|i| {
+                    (i.index, i.name.as_str(), i.friendly_name.as_deref())
+                }),
+            )
         }
 
         /// Fallback: parse /proc/net/route to get default gateway
@@ -444,10 +589,47 @@ pub mod desktop {
             ))
         }
 
+        #[cfg(target_os = "windows")]
+        fn interface_luid_by_index(ifindex: u32) -> Result<u64> {
+            use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceIndexToLuid;
+            use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+            let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+            let ret = unsafe { ConvertInterfaceIndexToLuid(ifindex, &mut luid) };
+            if ret != 0 {
+                anyhow::bail!(
+                    "ConvertInterfaceIndexToLuid failed for ifindex {}: error {}",
+                    ifindex,
+                    ret
+                );
+            }
+            let luid = unsafe { std::mem::transmute::<NET_LUID_LH, u64>(luid) };
+            if luid == 0 {
+                anyhow::bail!(
+                    "ConvertInterfaceIndexToLuid returned zero LUID for ifindex {}",
+                    ifindex
+                );
+            }
+            Ok(luid)
+        }
+
+        #[cfg(any(target_os = "windows", test))]
+        fn require_live_tun_identity(
+            leases: &DynamicBypassGate,
+            lease: DynamicBypassLease,
+        ) -> Result<TunIdentity> {
+            leases
+                .tun_identity(lease)
+                .ok_or_else(|| anyhow::Error::new(TunIdentityNotReady))
+        }
+
         /// Read-only experimental anchor: only IPv4 default routes with a real gateway,
         /// connected interface, no disabled default routing, unique best effective metric.
         #[cfg(target_os = "windows")]
-        fn collect_experimental_anchor(handle: &Handle) -> Result<LiveBypassAnchor> {
+        fn collect_experimental_anchor(
+            handle: &Handle,
+            owned_tun: Option<TunIdentity>,
+        ) -> Result<LiveBypassAnchor> {
             let routes = futures::executor::block_on(handle.list())
                 .context("failed to enumerate routes for physical anchor")?;
             let mut candidates = Vec::new();
@@ -467,6 +649,11 @@ pub mod desktop {
                 let Some(luid) = route_luid(&route) else {
                     continue;
                 };
+                if let Some(owned_tun) = owned_tun {
+                    if is_owned_tun(Some(ifindex), Some(luid), owned_tun) {
+                        continue;
+                    }
+                }
                 let Some(route_metric) = route.metric else {
                     continue;
                 };
@@ -489,7 +676,7 @@ pub mod desktop {
                     default_routes_disabled: !default_enabled,
                 });
             }
-            select_unique_ipv4_default(&candidates)
+            select_unique_ipv4_default(&candidates, owned_tun)
         }
 
         #[cfg(target_os = "windows")]
@@ -504,7 +691,7 @@ pub mod desktop {
             debug!("[WS-DNS] blocking anchor validation started");
             let result = tokio::task::spawn_blocking(move || {
                 let _guard = blocking.enter();
-                Self::collect_experimental_anchor(&handle)
+                Self::collect_experimental_anchor(&handle, None)
             })
             .await;
             Self::log_slow_blocking("anchor validation", started);
@@ -854,6 +1041,43 @@ pub mod desktop {
             }
         }
 
+        async fn register_dynamic_bypass_tun_identity(
+            &self,
+            lease: DynamicBypassLease,
+            interface_name: &str,
+        ) -> Result<()> {
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (lease, interface_name);
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let ifindex = Self::get_unique_iface_index(interface_name)?;
+                let luid = Self::interface_luid_by_index(ifindex)?;
+                let identity = TunIdentity { ifindex, luid };
+                match self.leases.register_tun_identity(lease, identity) {
+                    Ok(registered) => {
+                        if registered {
+                            info!(
+                                "[WS-DNS] own TUN identity registered for lease {}: ifindex={} luid={}",
+                                lease, ifindex, luid
+                            );
+                        } else {
+                            debug!(
+                                "[WS-DNS] own TUN identity already registered for lease {}: ifindex={} luid={}",
+                                lease, ifindex, luid
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        anyhow::bail!("experimental bypass lease {lease}: {reason}");
+                    }
+                }
+            }
+        }
+
         async fn close_dynamic_bypass_lease(
             &self,
             lease: DynamicBypassLease,
@@ -895,6 +1119,7 @@ pub mod desktop {
                     };
                     anchor
                 };
+                let owned_tun = Self::require_live_tun_identity(&self.leases, lease)?;
 
                 let handle = self.handle.clone();
                 let blocking = self.blocking.clone();
@@ -902,7 +1127,7 @@ pub mod desktop {
                 debug!("[WS-DNS] blocking live anchor check started");
                 let result = tokio::task::spawn_blocking(move || {
                     let _guard = blocking.enter();
-                    Self::collect_experimental_anchor(&handle)
+                    Self::collect_experimental_anchor(&handle, Some(owned_tun))
                 })
                 .await;
                 Self::log_slow_blocking("live anchor check", started);
@@ -916,17 +1141,7 @@ pub mod desktop {
                 if !self.leases.is_active(lease) {
                     anyhow::bail!("dynamic bypass lease {lease} closed during anchor check");
                 }
-                if current != expected {
-                    anyhow::bail!(
-                        "physical route anchor changed: expected gateway {} / ifindex {} / luid {:?}, current gateway {} / ifindex {} / luid {:?}",
-                        expected.gateway,
-                        expected.ifindex,
-                        expected.luid,
-                        current.gateway,
-                        current.ifindex,
-                        current.luid
-                    );
-                }
+                ensure_live_anchor_matches(expected, current)?;
                 Ok(Some(current))
             }
         }
@@ -1095,6 +1310,36 @@ pub mod desktop {
             }
         }
 
+        const PHYSICAL_LUID: u64 = 19_985_273_102_270_464;
+        const WINTUN_LUID: u64 = 14_918_723_538_255_872;
+
+        fn v4_gateway(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+            IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+        }
+
+        fn physical_candidate() -> AnchorCandidate {
+            candidate(v4_gateway(192, 168, 0, 1), 23, Some(PHYSICAL_LUID), 0, 55)
+        }
+
+        fn wintun_candidate() -> AnchorCandidate {
+            candidate(v4_gateway(10, 0, 0, 1), 65, Some(WINTUN_LUID), 1, 5)
+        }
+
+        fn wintun_identity() -> TunIdentity {
+            TunIdentity {
+                ifindex: 65,
+                luid: WINTUN_LUID,
+            }
+        }
+
+        fn physical_anchor() -> LiveBypassAnchor {
+            LiveBypassAnchor {
+                gateway: v4_gateway(192, 168, 0, 1),
+                ifindex: 23,
+                luid: Some(PHYSICAL_LUID),
+            }
+        }
+
         #[test]
         fn route_identity_prefers_luid_and_checks_metric_separately() {
             assert!(v4_anchor(Some(11), 1).equivalent(&v4_anchor(Some(11), 2)));
@@ -1153,11 +1398,14 @@ pub mod desktop {
             let second = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
             let third = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
 
-            let best = select_unique_ipv4_default(&[
-                candidate(second, 2, Some(2), 100, 100),
-                candidate(first, 1, Some(1), 10, 100),
-                candidate(third, 3, Some(3), 200, 1),
-            ])
+            let best = select_unique_ipv4_default(
+                &[
+                    candidate(second, 2, Some(2), 100, 100),
+                    candidate(first, 1, Some(1), 10, 100),
+                    candidate(third, 3, Some(3), 200, 1),
+                ],
+                None,
+            )
             .unwrap();
             assert_eq!(best.gateway, first);
             assert_eq!(best.ifindex, 1);
@@ -1165,17 +1413,23 @@ pub mod desktop {
 
             // Эффективные метрики: first = 10 + 250 = 260,
             // third = 200 + 1 = 201; меньшая effective metric выбирает third.
-            let best = select_unique_ipv4_default(&[
-                candidate(first, 1, Some(1), 10, 250),
-                candidate(third, 3, Some(3), 200, 1),
-            ])
+            let best = select_unique_ipv4_default(
+                &[
+                    candidate(first, 1, Some(1), 10, 250),
+                    candidate(third, 3, Some(3), 200, 1),
+                ],
+                None,
+            )
             .unwrap();
             assert_eq!(best.gateway, third);
 
-            assert!(select_unique_ipv4_default(&[
-                candidate(first, 1, Some(1), 10, 10),
-                candidate(second, 2, Some(2), 10, 10),
-            ])
+            assert!(select_unique_ipv4_default(
+                &[
+                    candidate(first, 1, Some(1), 10, 10),
+                    candidate(second, 2, Some(2), 10, 10),
+                ],
+                None,
+            )
             .is_err());
         }
 
@@ -1226,17 +1480,235 @@ pub mod desktop {
                 ..valid
             };
 
-            let best = select_unique_ipv4_default(&[
-                valid,
-                ipv6,
-                on_link,
-                disabled,
-                unspecified_gateway,
-                wintun_slash_one,
-            ])
+            let best = select_unique_ipv4_default(
+                &[
+                    valid,
+                    ipv6,
+                    on_link,
+                    disabled,
+                    unspecified_gateway,
+                    wintun_slash_one,
+                ],
+                None,
+            )
             .unwrap();
             assert_eq!(best.gateway, first);
             assert_eq!(best.ifindex, 1);
+        }
+
+        #[test]
+        fn live_selector_excludes_own_tun_default() {
+            let selected = select_unique_ipv4_default(
+                &[physical_candidate(), wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap();
+            assert_eq!(selected, physical_anchor());
+            ensure_live_anchor_matches(physical_anchor(), selected).unwrap();
+        }
+
+        #[test]
+        fn changed_physical_gateway_invalidates_saved_anchor() {
+            let mut changed = physical_candidate();
+            changed.gateway = Some(v4_gateway(192, 168, 0, 254));
+
+            let selected = select_unique_ipv4_default(
+                &[changed, wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap();
+
+            assert_eq!(selected.gateway, v4_gateway(192, 168, 0, 254));
+            assert!(ensure_live_anchor_matches(physical_anchor(), selected).is_err());
+        }
+
+        #[test]
+        fn preferred_physical_interface_change_invalidates_saved_anchor() {
+            let ethernet = candidate(
+                v4_gateway(192, 168, 1, 1),
+                24,
+                Some(29_985_273_102_270_464),
+                0,
+                10,
+            );
+
+            let selected = select_unique_ipv4_default(
+                &[physical_candidate(), ethernet, wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap();
+
+            assert_eq!(selected.ifindex, 24);
+            assert_eq!(selected.gateway, v4_gateway(192, 168, 1, 1));
+            assert!(ensure_live_anchor_matches(physical_anchor(), selected).is_err());
+        }
+
+        #[test]
+        fn own_tun_only_has_no_physical_anchor() {
+            let error = select_unique_ipv4_default(
+                &[wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("no unique IPv4 default route for physical anchor"));
+        }
+
+        #[test]
+        fn ambiguous_physical_defaults_are_rejected() {
+            let second_physical = candidate(
+                v4_gateway(192, 168, 1, 1),
+                24,
+                Some(29_985_273_102_270_465),
+                10,
+                45,
+            );
+
+            let error = select_unique_ipv4_default(
+                &[physical_candidate(), second_physical, wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("ambiguous IPv4 physical anchor"));
+        }
+
+        #[test]
+        fn foreign_virtual_interface_is_not_excluded() {
+            let other_vpn = candidate(
+                v4_gateway(10, 8, 0, 1),
+                70,
+                Some(777),
+                0,
+                1,
+            );
+
+            let selected = select_unique_ipv4_default(
+                &[physical_candidate(), other_vpn, wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap();
+
+            assert_eq!(selected.ifindex, 70);
+            assert_eq!(selected.luid, Some(777));
+        }
+
+        #[test]
+        fn reused_ifindex_with_other_luid_is_not_excluded() {
+            let reused = candidate(
+                v4_gateway(10, 9, 0, 1),
+                65,
+                Some(888),
+                0,
+                1,
+            );
+
+            let selected = select_unique_ipv4_default(
+                &[physical_candidate(), reused, wintun_candidate()],
+                Some(wintun_identity()),
+            )
+            .unwrap();
+
+            assert_eq!(selected.ifindex, 65);
+            assert_eq!(selected.luid, Some(888));
+        }
+
+        #[test]
+        fn tun_identity_is_immutable_within_lease_and_cleared() {
+            let leases = DynamicBypassGate::default();
+            let first = leases.allocate_pending();
+            let first_identity = TunIdentity {
+                ifindex: 65,
+                luid: WINTUN_LUID,
+            };
+            assert!(leases.register_tun_identity(first, first_identity).is_err());
+            assert!(leases.activate_pending(first));
+            assert_eq!(leases.register_tun_identity(first, first_identity), Ok(true));
+            assert_eq!(
+                leases.register_tun_identity(first, first_identity),
+                Ok(false)
+            );
+            assert_eq!(leases.tun_identity(first), Some(first_identity));
+
+            let recreated_identity = TunIdentity {
+                ifindex: 66,
+                luid: WINTUN_LUID + 1,
+            };
+            assert!(leases
+                .register_tun_identity(first, recreated_identity)
+                .is_err());
+            assert_eq!(leases.tun_identity(first), Some(first_identity));
+
+            leases.invalidate();
+            assert_eq!(leases.tun_identity(first), None);
+            let second = leases.allocate_pending();
+            assert!(leases.activate_pending(second));
+            assert!(leases.register_tun_identity(first, first_identity).is_err());
+            assert_eq!(leases.tun_identity(second), None);
+
+            let second_identity = TunIdentity {
+                ifindex: 67,
+                luid: WINTUN_LUID + 2,
+            };
+            assert_eq!(
+                leases.register_tun_identity(second, second_identity),
+                Ok(true)
+            );
+            assert!(leases.register_tun_identity(first, first_identity).is_err());
+            assert_eq!(leases.tun_identity(second), Some(second_identity));
+            assert!(!leases.close(first));
+            assert_eq!(leases.tun_identity(second), Some(second_identity));
+            assert!(leases.close(second));
+            assert_eq!(leases.tun_identity(second), None);
+        }
+
+        #[test]
+        fn interface_name_lookup_rejects_ambiguous_matches() {
+            let unique = [(23u32, "Wi-Fi", Some("Wi-Fi"))];
+            assert_eq!(unique_interface_index_by_name("Wi-Fi", unique).unwrap(), 23);
+            assert!(unique_interface_index_by_name("missing", unique).is_err());
+
+            let ambiguous = [
+                (23u32, "anet-client", Some("Wi-Fi")),
+                (65u32, "Ethernet", Some("anet-client")),
+            ];
+            let error = unique_interface_index_by_name("anet-client", ambiguous).unwrap_err();
+            assert!(error.to_string().contains("ambiguous"));
+        }
+
+        #[test]
+        fn live_anchor_requires_registered_tun_identity() {
+            let leases = DynamicBypassGate::default();
+            let lease = leases.allocate_pending();
+            assert!(leases.activate_pending(lease));
+
+            let error = DesktopRouteManager::require_live_tun_identity(&leases, lease)
+                .expect_err("active lease without TUN identity must not invoke live selection");
+            assert!(error.downcast_ref::<TunIdentityNotReady>().is_some());
+
+            let identity = TunIdentity {
+                ifindex: 65,
+                luid: WINTUN_LUID,
+            };
+            assert_eq!(leases.register_tun_identity(lease, identity), Ok(true));
+            assert_eq!(
+                DesktopRouteManager::require_live_tun_identity(&leases, lease).unwrap(),
+                identity
+            );
+        }
+
+        #[test]
+        fn selector_without_tun_identity_keeps_legacy_ranking() {
+            let selected = select_unique_ipv4_default(
+                &[physical_candidate(), wintun_candidate()],
+                None,
+            )
+            .unwrap();
+            assert_eq!(selected.gateway, v4_gateway(10, 0, 0, 1));
+            assert_eq!(selected.ifindex, 65);
+            assert_eq!(selected.luid, Some(WINTUN_LUID));
         }
 
         #[test]

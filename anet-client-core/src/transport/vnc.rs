@@ -369,6 +369,7 @@ impl ClientTransport for VncTransport {
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
             refresh_drain: None,
+            refresh_lease: None,
         })
     }
 }

@@ -4,7 +4,7 @@ use crate::auth::{AuthChannel, AuthDenyError, AuthHandler};
 use crate::config::{
     CoreConfig, PerAppMode, ServerConfig, TransportMode, WebSocketConfig as ClientWsConfig,
 };
-use crate::traits::RouteManager;
+use crate::traits::{DynamicBypassLease, RouteManager};
 use anet_common::consts::{CLIENT_SEQUENCE_START, WS_MUX_ACK_MAGIC, WS_MUX_BIND_MAGIC};
 use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
@@ -1626,6 +1626,7 @@ impl ClientTransport for WebSocketTransport {
         let logical_session_id = auth_response.session_id.clone();
 
         let mut refresh_controller: Option<Arc<RefreshController>> = None;
+        let mut refresh_lease: Option<DynamicBypassLease> = None;
         if self.config.websocket.dns_refresh {
             let (host, port) = self.server.host_port()?;
             if let Some(reason) = self.dns_refresh_disabled_reason(&host) {
@@ -1633,6 +1634,7 @@ impl ClientTransport for WebSocketTransport {
             } else {
                 match self.route_manager.open_dynamic_bypass_lease().await {
                     Ok(Some(lease)) => {
+                        refresh_lease = Some(lease);
                         refresh_controller = Some(RefreshController::new(
                             Arc::new(self.config.clone()),
                             self.server.clone(),
@@ -1777,6 +1779,7 @@ impl ClientTransport for WebSocketTransport {
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
             refresh_drain,
+            refresh_lease,
         })
     }
 }

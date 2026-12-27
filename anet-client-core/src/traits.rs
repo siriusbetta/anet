@@ -19,6 +19,20 @@ pub struct LiveBypassAnchor {
     pub luid: Option<u64>,
 }
 
+/// Ошибка означает, что для активного экспериментального lease ещё не
+/// зарегистрирована точная identity собственного TUN. Refresh в этом состоянии
+/// не должен выбирать anchor или публиковать targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunIdentityNotReady;
+
+impl std::fmt::Display for TunIdentityNotReady {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("own TUN identity is not registered for the active lease")
+    }
+}
+
+impl std::error::Error for TunIdentityNotReady {}
+
 /// Результат добавления динамического bypass-маршрута.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassRouteOutcome {
@@ -91,6 +105,18 @@ pub trait RouteManager: Send + Sync {
         Ok(None)
     }
 
+    /// Зарегистрировать точную identity TUN (IfIndex и LUID), созданного для
+    /// указанного lease. Identity неизменяема в рамках lease: повторная
+    /// регистрация той же identity идемпотентна, отличающаяся отклоняется.
+    /// Для менеджеров без experimental refresh это no-op.
+    async fn register_dynamic_bypass_tun_identity(
+        &self,
+        _lease: DynamicBypassLease,
+        _interface_name: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Закрыть lease после остановки worker/drain. Не затрагивает более новый lease.
     async fn close_dynamic_bypass_lease(&self, _lease: DynamicBypassLease) -> Result<()> {
         Ok(())
@@ -98,7 +124,9 @@ pub trait RouteManager: Send + Sync {
 
     /// Вернуть сохранённый физический anchor, если он всё ещё совпадает с текущим
     /// физическим default-маршрутом и разрешения данного lease. `Ok(None)` означает,
-    /// что менеджер не поддерживает anchor или lease не активен.
+    /// что менеджер не поддерживает anchor или lease не активен. Если lease
+    /// активен, но identity собственного TUN ещё не зарегистрирована, возвращается
+    /// ошибка `TunIdentityNotReady`; live-селектор в этом состоянии не запускается.
     async fn live_bypass_anchor(
         &self,
         _lease: DynamicBypassLease,

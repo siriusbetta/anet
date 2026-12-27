@@ -32,6 +32,10 @@ pub struct ConnectionResult {
     pub shutdown_hook: Option<ShutdownHook>,
     /// Await до `restore_routes`: гарантирует, что refresh не добавит маршрут после очистки.
     pub refresh_drain: Option<ShutdownHook>,
+    /// Lease экспериментального Windows WSS DNS refresh, открытый этим
+    /// транспортом. Нужен клиенту, чтобы привязать identity TUN к этому lease
+    /// после создания интерфейса. Для legacy/других транспортов всегда `None`.
+    pub(crate) refresh_lease: Option<crate::traits::DynamicBypassLease>,
 }
 
 #[async_trait]

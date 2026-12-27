@@ -2,6 +2,7 @@ use super::websocket::PinnedTargets;
 use crate::config::{CoreConfig, ServerConfig};
 use crate::traits::{
     BypassRouteOutcome, DynamicBypassLease, LiveBypassAnchor, RouteManager,
+    TunIdentityNotReady,
 };
 use anyhow::{bail, Result};
 #[cfg(target_os = "windows")]
@@ -422,6 +423,13 @@ async fn execute_refresh(
             state.mark_anchor_invalid("physical bypass anchor is unavailable");
             return;
         }
+        Err(error) if error.downcast_ref::<TunIdentityNotReady>().is_some() => {
+            info!(
+                "[WS-DNS] refresh deferred: own TUN identity is not registered for lease {}",
+                inputs.lease
+            );
+            return;
+        }
         Err(error) => {
             state.mark_anchor_invalid(&format!("physical bypass anchor is invalid: {error:#}"));
             return;
@@ -492,6 +500,12 @@ async fn execute_refresh(
         }
         Ok(None) => {
             state.mark_anchor_invalid("physical bypass anchor disappeared during DNS lookup");
+            return;
+        }
+        Err(error) if error.downcast_ref::<TunIdentityNotReady>().is_some() => {
+            info!(
+                "[WS-DNS] refresh stopped after DNS: own TUN identity is not registered"
+            );
             return;
         }
         Err(error) => {
@@ -715,6 +729,12 @@ where
 
     match route_manager.live_bypass_anchor(lease).await {
         Ok(Some(current)) if current == anchor => {}
+        Err(error) if error.downcast_ref::<TunIdentityNotReady>().is_some() => {
+            info!(
+                "[WS-DNS] refresh stopped before publication: own TUN identity is not registered"
+            );
+            return Ok(RefreshApplyOutcome::Cancelled);
+        }
         Ok(_) | Err(_) => {
             info!("[WS-DNS] physical anchor changed or became invalid during route update");
             return Ok(RefreshApplyOutcome::AnchorChanged);
@@ -965,6 +985,7 @@ mod tests {
     use crate::config::CoreConfig;
     use crate::traits::BypassRouteRegistration;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use tokio::sync::Semaphore;
     use tokio::time::timeout;
@@ -972,6 +993,9 @@ mod tests {
     #[derive(Default)]
     struct FakeRouteState {
         calls: Mutex<Vec<IpAddr>>,
+        identity_not_ready: AtomicBool,
+        live_calls: AtomicUsize,
+        identity_not_ready_returns: AtomicUsize,
         fail_on: Mutex<HashSet<IpAddr>>,
         external: Mutex<HashSet<IpAddr>>,
         owned: Mutex<HashSet<IpAddr>>,
@@ -1028,6 +1052,13 @@ mod tests {
             &self,
             _lease: DynamicBypassLease,
         ) -> Result<Option<LiveBypassAnchor>> {
+            self.state.live_calls.fetch_add(1, Ordering::SeqCst);
+            if self.state.identity_not_ready.load(Ordering::SeqCst) {
+                self.state
+                    .identity_not_ready_returns
+                    .fetch_add(1, Ordering::SeqCst);
+                return Err(TunIdentityNotReady.into());
+            }
             Ok(Some(self.anchor))
         }
 
@@ -1628,6 +1659,53 @@ mod tests {
         let (outcome, ()) = tokio::join!(apply, control);
         assert_eq!(outcome.unwrap(), RefreshApplyOutcome::Cancelled);
         assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+    }
+
+    #[tokio::test]
+    async fn refresh_defers_until_own_tun_identity_is_registered() {
+        let mut config = CoreConfig::default();
+        config.main.dns_server_list.clear();
+        let mut server = ServerConfig::default();
+        server.dsn = "wss://vpn.example.com:443".to_string();
+        let (route_manager, route_state) = fake_route_manager();
+        route_state
+            .identity_not_ready
+            .store(true, Ordering::SeqCst);
+        let initial_ip = ipv4(192, 0, 2, 10);
+        let targets = targets(&[initial_ip]);
+        let controller = RefreshController::new(
+            Arc::new(config),
+            server,
+            443,
+            targets.clone(),
+            route_manager,
+            1,
+        );
+
+        let request = controller.request().expect("refresh request");
+        assert!(timeout(Duration::from_secs(4), request)
+            .await
+            .expect("refresh request timed out")
+            .is_ok());
+
+        assert!(!controller.anchor_invalid());
+        assert!(!controller.fallback_required());
+        assert_eq!(route_state.live_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            route_state
+                .identity_not_ready_returns
+                .load(Ordering::SeqCst),
+            1
+        );
+        assert!(route_state
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(initial_ip)][..]);
+
+        controller.shutdown_and_wait().await;
     }
 
     #[tokio::test]
