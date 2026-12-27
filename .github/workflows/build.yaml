@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [ "master", "test/*", "dev/*", "fixes/*" ]
+    branches: [ "master", "test/*", "dev/*", "fixes/*", "!fixes/wss-dns-refresh" ]
   workflow_dispatch:
 
 jobs:
