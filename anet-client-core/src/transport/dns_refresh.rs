@@ -1,9 +1,8 @@
+use super::dns_refresh_platform::{DnsRefreshSession, RefreshGate};
 use super::websocket::PinnedTargets;
+#[cfg(target_os = "windows")]
 use crate::config::{CoreConfig, ServerConfig};
-use crate::traits::{
-    BypassRouteOutcome, DynamicBypassLease, LiveBypassAnchor, RouteManager,
-    TunIdentityNotReady,
-};
+use crate::traits::{BypassRouteOutcome, LiveBypassAnchor, TunIdentityNotReady};
 use anyhow::{bail, Result};
 #[cfg(target_os = "windows")]
 use anyhow::Context;
@@ -93,47 +92,6 @@ impl Drop for RefreshInFlightGuard<'_> {
     }
 }
 
-/// Синхронизирует принятую отмену/остановку с публикацией нового target set.
-/// Cancel и publish используют одну критическую секцию: после принятой отмены
-/// публикация невозможна.
-#[derive(Default)]
-struct RefreshCancelGate {
-    generation: StdMutex<u64>,
-}
-
-impl RefreshCancelGate {
-    fn current(&self) -> u64 {
-        *self
-            .generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn cancel(&self) -> u64 {
-        let mut generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *generation = generation.wrapping_add(1);
-        *generation
-    }
-
-    fn publish_if_not_cancelled<T>(
-        &self,
-        baseline: u64,
-        publish: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *generation != baseline {
-            return None;
-        }
-        Some(publish())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RefreshApplyOutcome {
     Published(u64),
@@ -155,35 +113,47 @@ struct RefreshControl {
     request_rx: Option<mpsc::UnboundedReceiver<RefreshRequest>>,
 }
 
+enum ShutdownStatus {
+    Idle,
+    Running(watch::Sender<bool>),
+    Done,
+}
+
+struct ShutdownState {
+    status: StdMutex<ShutdownStatus>,
+}
+
+impl Default for ShutdownState {
+    fn default() -> Self {
+        Self {
+            status: StdMutex::new(ShutdownStatus::Idle),
+        }
+    }
+}
+
 struct WorkerInputs {
     targets: Arc<PinnedTargets>,
-    config: Arc<CoreConfig>,
-    server: ServerConfig,
     port: u16,
-    route_manager: Arc<dyn RouteManager>,
+    session: Arc<dyn DnsRefreshSession>,
     initial_ips: HashSet<Ipv4Addr>,
-    lease: DynamicBypassLease,
 }
 
 /// Владелец единственного refresh-worker транспорта и его drain.
 pub(super) struct RefreshController {
     state: Arc<RefreshState>,
-    cancel_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     request_tx: mpsc::UnboundedSender<RefreshRequest>,
     control: StdMutex<RefreshControl>,
     inputs: Arc<WorkerInputs>,
-    cancel_gate: Arc<RefreshCancelGate>,
+    gate: Arc<RefreshGate>,
+    shutdown: Arc<ShutdownState>,
 }
 
 impl RefreshController {
     pub(super) fn new(
-        config: Arc<CoreConfig>,
-        server: ServerConfig,
         port: u16,
         targets: Arc<PinnedTargets>,
-        route_manager: Arc<dyn RouteManager>,
-        lease: DynamicBypassLease,
+        session: Arc<dyn DnsRefreshSession>,
     ) -> Arc<Self> {
         let initial_ips: HashSet<Ipv4Addr> = targets
             .current_addrs()
@@ -193,23 +163,18 @@ impl RefreshController {
                 IpAddr::V6(_) => None,
             })
             .collect();
+        let gate = session.gate();
         let inputs = Arc::new(WorkerInputs {
             targets,
-            config,
-            server,
             port,
-            route_manager,
+            session,
             initial_ips,
-            lease,
         });
-        let cancel_gate = Arc::new(RefreshCancelGate::default());
         let (request_tx, request_rx) = mpsc::unbounded_channel();
-        let (cancel_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
 
         Arc::new(Self {
             state: Arc::new(RefreshState::default()),
-            cancel_tx,
             shutdown_tx,
             request_tx,
             control: StdMutex::new(RefreshControl {
@@ -218,7 +183,8 @@ impl RefreshController {
                 request_rx: Some(request_rx),
             }),
             inputs,
-            cancel_gate,
+            gate,
+            shutdown: Arc::new(ShutdownState::default()),
         })
     }
 
@@ -232,6 +198,10 @@ impl RefreshController {
             debug!("[WS-DNS] refresh request ignored: transport is shutting down");
             return None;
         }
+        let Some((cancel_baseline, cancel_rx)) = self.gate.begin_request() else {
+            debug!("[WS-DNS] refresh request ignored: refresh session is terminal");
+            return None;
+        };
 
         if control.worker.is_none() {
             let Some(request_rx) = control.request_rx.take() else {
@@ -240,13 +210,13 @@ impl RefreshController {
             let state = self.state.clone();
             let inputs = self.inputs.clone();
             let shutdown_rx = self.shutdown_tx.subscribe();
-            let cancel_gate = self.cancel_gate.clone();
+            let gate = self.gate.clone();
             control.worker = Some(tokio::spawn(run_refresh_worker(
                 request_rx,
                 state,
                 shutdown_rx,
                 inputs,
-                cancel_gate,
+                gate,
             )));
             info!("[WS-DNS] refresh worker started");
         }
@@ -254,8 +224,8 @@ impl RefreshController {
         let (done_tx, done_rx) = oneshot::channel();
         let request = RefreshRequest {
             done: done_tx,
-            cancel_rx: self.cancel_tx.subscribe(),
-            cancel_baseline: self.cancel_gate.current(),
+            cancel_rx,
+            cancel_baseline,
         };
         if self.request_tx.send(request).is_err() {
             return None;
@@ -265,64 +235,118 @@ impl RefreshController {
 
     /// Отменить текущий запрос. Сам worker остаётся жив для следующих reconnect.
     pub(super) fn cancel(&self) {
-        self.cancel_gate.cancel();
-        let next = self.cancel_tx.borrow().wrapping_add(1);
-        self.cancel_tx.send_replace(next);
+        self.gate.cancel();
     }
 
     /// Закрыть приём новых запросов и разбудить worker. Не блокирует.
     pub(super) fn signal_shutdown(&self) {
-        {
-            let mut control = self
-                .control
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            control.closed = true;
-            control.request_rx.take();
-        }
-        self.cancel_gate.cancel();
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        control.closed = true;
+        control.request_rx.take();
+        self.gate.shutdown();
+        drop(control);
         let _ = self.shutdown_tx.send(true);
     }
 
     /// Остановить worker и дождаться его завершения. Используется drain перед restore_routes.
     pub(super) async fn shutdown_and_wait(&self) {
         self.signal_shutdown();
-        let worker = {
-            let mut control = self
-                .control
+        let (receiver, sender) = {
+            let mut state = self
+                .shutdown
+                .status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            control.worker.take()
+            let existing = match &*state {
+                ShutdownStatus::Done => return,
+                ShutdownStatus::Running(sender) => Some(sender.clone()),
+                ShutdownStatus::Idle => None,
+            };
+            if let Some(sender) = existing {
+                (sender.subscribe(), None)
+            } else {
+                let (sender, receiver) = watch::channel(false);
+                *state = ShutdownStatus::Running(sender.clone());
+                (receiver, Some(sender))
+            }
         };
-        if let Some(worker) = worker {
-            info!("[WS-DNS] drain waiting for refresh worker");
-            if let Err(error) = worker.await {
-                warn!("[WS-DNS] refresh worker join failed: {}", error);
-            }
-            info!("[WS-DNS] drain complete");
+
+        if let Some(sender) = sender {
+            let worker = {
+                let mut control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                control.worker.take()
+            };
+            let state = self.shutdown.clone();
+            let session = self.inputs.session.clone();
+            let lease_suffix = session
+                .lease_id()
+                .map(|lease| format!(" (lease {lease})"))
+                .unwrap_or_default();
+
+            tokio::spawn(async move {
+                info!("[WS-DNS] drain started{}", lease_suffix);
+                if let Some(worker) = worker {
+                    if let Err(error) = worker.await {
+                        warn!(
+                            "[WS-DNS] refresh worker join failed{}: {}",
+                            lease_suffix, error
+                        );
+                    }
+                }
+                let close_result = session.close().await;
+                let cleanup_ok = close_result.is_ok();
+                match close_result {
+                    Ok(()) => info!("[WS-DNS] drain complete{}", lease_suffix),
+                    Err(error) => warn!(
+                        "[WS-DNS] drain finished with cleanup error{}: {:#}",
+                        lease_suffix, error
+                    ),
+                }
+                {
+                    let mut state = state
+                        .status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *state = if cleanup_ok {
+                        ShutdownStatus::Done
+                    } else {
+                        ShutdownStatus::Idle
+                    };
+                }
+                let _ = sender.send(true);
+            });
         }
-        let lease = self.inputs.lease;
-        if lease != 0 {
-            if let Err(error) = self
-                .inputs
-                .route_manager
-                .close_dynamic_bypass_lease(lease)
-                .await
-            {
-                warn!(
-                    "[WS-DNS] failed to close dynamic bypass lease {}: {:#}",
-                    lease, error
-                );
-            }
-        }
+
+        wait_for_shutdown(receiver).await;
     }
 
     pub(super) fn fallback_required(&self) -> bool {
-        self.state.fallback_required()
+        self.state.fallback_required() || self.gate.network_invalidated()
+    }
+
+    pub(super) fn network_invalidated(&self) -> bool {
+        self.gate.network_invalidated()
     }
 
     pub(super) fn anchor_invalid(&self) -> bool {
         self.state.anchor_invalid()
+    }
+}
+
+async fn wait_for_shutdown(mut receiver: watch::Receiver<bool>) {
+    loop {
+        if *receiver.borrow() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -331,18 +355,25 @@ async fn run_refresh_worker(
     state: Arc<RefreshState>,
     mut shutdown_rx: watch::Receiver<bool>,
     inputs: Arc<WorkerInputs>,
-    cancel_gate: Arc<RefreshCancelGate>,
+    gate: Arc<RefreshGate>,
 ) {
     let mut dynamic_ips = HashSet::new();
+    let mut gate_rx = gate.subscribe();
     info!("[WS-DNS] refresh worker ready");
 
     loop {
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow() || gate.is_terminal() {
             break;
         }
         let request = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => break,
+            changed = gate_rx.changed() => {
+                if changed.is_err() || gate.is_terminal() {
+                    break;
+                }
+                continue
+            }
             request = request_rx.recv() => match request {
                 Some(request) => request,
                 None => break,
@@ -354,6 +385,10 @@ async fn run_refresh_worker(
             mut cancel_rx,
             cancel_baseline,
         } = request;
+        if gate.is_terminal() {
+            let _ = done.send(());
+            break;
+        }
         {
             match state.try_begin() {
                 Some(_guard) => {
@@ -365,7 +400,6 @@ async fn run_refresh_worker(
                         &inputs,
                         &mut dynamic_ips,
                         cancel_baseline,
-                        &cancel_gate,
                     )
                     .await;
                 }
@@ -386,9 +420,13 @@ async fn execute_refresh(
     inputs: &WorkerInputs,
     dynamic_ips: &mut HashSet<Ipv4Addr>,
     cancel_baseline: u64,
-    cancel_gate: &RefreshCancelGate,
 ) {
     info!("[WS-DNS] refresh triggered by reconnect attempt");
+    let lease_suffix = inputs
+        .session
+        .lease_id()
+        .map(|lease| format!(" (lease {lease})"))
+        .unwrap_or_default();
 
     if state.fallback_required() {
         info!("[WS-DNS] refresh skipped: full reconnect already required");
@@ -413,11 +451,7 @@ async fn execute_refresh(
         return;
     }
 
-    let anchor = match inputs
-        .route_manager
-        .live_bypass_anchor(inputs.lease)
-        .await
-    {
+    let anchor = match inputs.session.live_anchor().await {
         Ok(Some(anchor)) => anchor,
         Ok(None) => {
             state.mark_anchor_invalid("physical bypass anchor is unavailable");
@@ -425,8 +459,8 @@ async fn execute_refresh(
         }
         Err(error) if error.downcast_ref::<TunIdentityNotReady>().is_some() => {
             info!(
-                "[WS-DNS] refresh deferred: own TUN identity is not registered for lease {}",
-                inputs.lease
+                "[WS-DNS] refresh deferred: own TUN identity is not registered{}",
+                lease_suffix
             );
             return;
         }
@@ -455,7 +489,7 @@ async fn execute_refresh(
 
     let resolved = match await_with_timeout(
         QUERY_TIMEOUT,
-        resolve_configured_ipv4(&inputs.config, &inputs.server, anchor.ifindex),
+        inputs.session.resolve_ipv4(anchor.ifindex),
         cancel_rx,
         shutdown_rx,
     )
@@ -488,11 +522,7 @@ async fn execute_refresh(
         return;
     }
 
-    let anchor_after_dns = match inputs
-        .route_manager
-        .live_bypass_anchor(inputs.lease)
-        .await
-    {
+    let anchor_after_dns = match inputs.session.live_anchor().await {
         Ok(Some(current_anchor)) if current_anchor == anchor => current_anchor,
         Ok(Some(_)) => {
             state.mark_anchor_invalid("physical bypass anchor changed during DNS lookup");
@@ -504,7 +534,8 @@ async fn execute_refresh(
         }
         Err(error) if error.downcast_ref::<TunIdentityNotReady>().is_some() => {
             info!(
-                "[WS-DNS] refresh stopped after DNS: own TUN identity is not registered"
+                "[WS-DNS] refresh stopped after DNS: own TUN identity is not registered{}",
+                lease_suffix
             );
             return;
         }
@@ -522,16 +553,14 @@ async fn execute_refresh(
 
     let outcome = apply_refreshed_targets(
         &inputs.targets,
-        inputs.route_manager.as_ref(),
+        inputs.session.as_ref(),
         anchor,
         &inputs.initial_ips,
         dynamic_ips,
         inputs.port,
         resolved,
         || is_cancelled(cancel_rx, shutdown_rx),
-        inputs.lease,
         cancel_baseline,
-        cancel_gate,
     )
     .await;
 
@@ -621,16 +650,14 @@ fn is_cancelled(
 
 async fn apply_refreshed_targets<F>(
     targets: &PinnedTargets,
-    route_manager: &dyn RouteManager,
+    session: &dyn DnsRefreshSession,
     anchor: LiveBypassAnchor,
     initial_ips: &HashSet<Ipv4Addr>,
     dynamic_ips: &mut HashSet<Ipv4Addr>,
     port: u16,
     mut resolved: Vec<Ipv4Addr>,
     mut is_cancelled: F,
-    lease: DynamicBypassLease,
     cancel_baseline: u64,
-    cancel_gate: &RefreshCancelGate,
 ) -> Result<RefreshApplyOutcome>
 where
     F: FnMut() -> bool + Send,
@@ -682,10 +709,7 @@ where
             return Ok(RefreshApplyOutcome::Cancelled);
         }
         let target = IpAddr::V4(ip);
-        match route_manager
-            .ensure_dynamic_bypass_route(lease, target, 32)
-            .await
-        {
+        match session.prepare_target(target, 32).await {
             Ok(registration) => {
                 match registration.outcome {
                     BypassRouteOutcome::Added => {
@@ -727,11 +751,16 @@ where
         return Ok(RefreshApplyOutcome::Cancelled);
     }
 
-    match route_manager.live_bypass_anchor(lease).await {
+    match session.live_anchor().await {
         Ok(Some(current)) if current == anchor => {}
         Err(error) if error.downcast_ref::<TunIdentityNotReady>().is_some() => {
+            let lease_suffix = session
+                .lease_id()
+                .map(|lease| format!(" (lease {lease})"))
+                .unwrap_or_default();
             info!(
-                "[WS-DNS] refresh stopped before publication: own TUN identity is not registered"
+                "[WS-DNS] refresh stopped before publication: own TUN identity is not registered{}",
+                lease_suffix
             );
             return Ok(RefreshApplyOutcome::Cancelled);
         }
@@ -756,7 +785,9 @@ where
         new_addrs
     );
     let published =
-        cancel_gate.publish_if_not_cancelled(cancel_baseline, || targets.publish_addrs(new_addrs));
+        session
+            .gate()
+            .publish_if_current(cancel_baseline, || targets.publish_addrs(new_addrs));
     match published {
         Some(Some(epoch)) => Ok(RefreshApplyOutcome::Published(epoch)),
         Some(None) => Ok(RefreshApplyOutcome::Unchanged),
@@ -959,21 +990,12 @@ mod windows_dns {
 }
 
 #[cfg(target_os = "windows")]
-async fn resolve_configured_ipv4(
+pub(super) async fn resolve_configured_ipv4(
     config: &CoreConfig,
     server: &ServerConfig,
     ifindex: u32,
 ) -> Result<Vec<Ipv4Addr>> {
     windows_dns::resolve_ipv4(config, server, ifindex).await
-}
-
-#[cfg(not(target_os = "windows"))]
-async fn resolve_configured_ipv4(
-    _config: &CoreConfig,
-    _server: &ServerConfig,
-    _ifindex: u32,
-) -> Result<Vec<Ipv4Addr>> {
-    bail!("WSS DNS refresh is supported only on Windows")
 }
 
 pub(super) use has_configured_ipv4_dns as supports_configured_dns;
@@ -982,13 +1004,55 @@ pub(super) use has_configured_ipv4_dns as supports_configured_dns;
 mod tests {
     use super::*;
     use anyhow::bail;
-    use crate::config::CoreConfig;
-    use crate::traits::BypassRouteRegistration;
+    use crate::traits::{
+        BypassRouteRegistration, DynamicBypassLease, RouteManager,
+    };
+    use futures::task::noop_waker_ref;
+    use std::future::Future;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
+    use std::task::{Context, Poll};
     use tokio::sync::Semaphore;
     use tokio::time::timeout;
+
+    struct TestGate {
+        started: Semaphore,
+        release: Semaphore,
+    }
+
+    impl TestGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: Semaphore::new(0),
+                release: Semaphore::new(0),
+            })
+        }
+
+        async fn wait_started(&self) {
+            let permit = self.started.acquire().await.expect("started signal");
+            permit.forget();
+        }
+
+        fn release(&self) {
+            self.release.add_permits(1);
+        }
+    }
+
+    fn assert_pending<F: Future>(future: Pin<&mut F>) {
+        let waker = noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(future.poll(&mut cx), Poll::Pending));
+    }
+
+    #[derive(Default)]
+    struct FakeSessionExtras {
+        close_gate: Option<Arc<TestGate>>,
+        resolved: Option<Vec<Ipv4Addr>>,
+        resolve_gate: Option<Arc<TestGate>>,
+        prepare_gate: Option<Arc<TestGate>>,
+    }
 
     #[derive(Default)]
     struct FakeRouteState {
@@ -1205,6 +1269,124 @@ mod tests {
         )
     }
 
+    struct FakeRefreshSession {
+        route_manager: Arc<dyn RouteManager>,
+        lease: DynamicBypassLease,
+        gate: Arc<RefreshGate>,
+        closed: AtomicBool,
+        close_gate: Option<Arc<TestGate>>,
+        resolved: Option<Vec<Ipv4Addr>>,
+        resolve_gate: Option<Arc<TestGate>>,
+        prepare_gate: Option<Arc<TestGate>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DnsRefreshSession for FakeRefreshSession {
+        fn gate(&self) -> Arc<RefreshGate> {
+            self.gate.clone()
+        }
+
+        async fn register_tun(&self, _interface_name: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn live_anchor(&self) -> Result<Option<LiveBypassAnchor>> {
+            self.route_manager.live_bypass_anchor(self.lease).await
+        }
+
+        async fn resolve_ipv4(&self, _ifindex: u32) -> Result<Vec<Ipv4Addr>> {
+            if let Some(gate) = &self.resolve_gate {
+                gate.started.add_permits(1);
+                let _permit = gate
+                    .release
+                    .acquire()
+                    .await
+                    .expect("resolve gate release");
+            }
+            match &self.resolved {
+                Some(ips) => Ok(ips.clone()),
+                None => bail!("FakeRefreshSession does not resolve DNS"),
+            }
+        }
+
+        async fn prepare_target(
+            &self,
+            target: IpAddr,
+            prefix: u8,
+        ) -> Result<BypassRouteRegistration> {
+            if let Some(gate) = &self.prepare_gate {
+                gate.started.add_permits(1);
+                let _permit = gate
+                    .release
+                    .acquire()
+                    .await
+                    .expect("prepare gate release");
+            }
+            self.route_manager
+                .ensure_dynamic_bypass_route(self.lease, target, prefix)
+                .await
+        }
+
+        async fn close(&self) -> Result<()> {
+            if let Some(gate) = &self.close_gate {
+                gate.started.add_permits(1);
+                let _permit = gate
+                    .release
+                    .acquire()
+                    .await
+                    .expect("close gate release");
+            }
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
+            self.route_manager
+                .close_dynamic_bypass_lease(self.lease)
+                .await
+        }
+    }
+
+    fn fake_session(
+        route_manager: Arc<dyn RouteManager>,
+        lease: DynamicBypassLease,
+    ) -> Arc<FakeRefreshSession> {
+        fake_session_with(route_manager, lease, FakeSessionExtras::default())
+    }
+
+    fn fake_session_with(
+        route_manager: Arc<dyn RouteManager>,
+        lease: DynamicBypassLease,
+        extras: FakeSessionExtras,
+    ) -> Arc<FakeRefreshSession> {
+        Arc::new(FakeRefreshSession {
+            route_manager,
+            lease,
+            gate: Arc::new(RefreshGate::default()),
+            closed: AtomicBool::new(false),
+            close_gate: extras.close_gate,
+            resolved: extras.resolved,
+            resolve_gate: extras.resolve_gate,
+            prepare_gate: extras.prepare_gate,
+        })
+    }
+
+    fn baseline(session: &FakeRefreshSession) -> u64 {
+        session
+            .gate()
+            .begin_request()
+            .expect("refresh gate is active")
+            .0
+    }
+
+    fn fake_controller(
+        route_manager: Arc<dyn RouteManager>,
+        lease: DynamicBypassLease,
+        targets: Arc<PinnedTargets>,
+    ) -> (Arc<RefreshController>, Arc<FakeRefreshSession>) {
+        let session = fake_session(route_manager, lease);
+        let controller = RefreshController::new(443, targets, session.clone());
+        (controller, session)
+    }
+
     #[test]
     fn configured_dns_uses_only_ipv4_servers() {
         let config = build_resolver_config(&[
@@ -1240,18 +1422,15 @@ mod tests {
     }
 
     #[test]
-    fn cancel_gate_blocks_publication_after_cancel_acceptance() {
-        let gate = RefreshCancelGate::default();
-        let baseline = gate.current();
+    fn gate_blocks_publication_after_cancel_acceptance() {
+        let gate = RefreshGate::default();
+        let (baseline, _) = gate.begin_request().expect("active gate");
         assert_eq!(
-            gate.publish_if_not_cancelled(baseline, || 7usize),
+            gate.publish_if_current(baseline, || 7usize),
             Some(7usize)
         );
         gate.cancel();
-        assert_eq!(
-            gate.publish_if_not_cancelled(baseline, || 7usize),
-            None
-        );
+        assert_eq!(gate.publish_if_current(baseline, || 7usize), None);
     }
 
     #[test]
@@ -1273,20 +1452,18 @@ mod tests {
         let initial = HashSet::from([old]);
         let mut dynamic = HashSet::new();
         let (route_manager, route_state) = fake_route_manager();
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await
         .unwrap();
@@ -1316,25 +1493,23 @@ mod tests {
         let initial = HashSet::from([old]);
         let mut dynamic = HashSet::new();
         let (route_manager, route_state) = fake_route_manager();
-        let cancel_gate = RefreshCancelGate::default();
         route_state
             .fail_on
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(IpAddr::V4(second_new));
+        let session = fake_session(route_manager, 1);
 
         let result = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, first_new, second_new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await;
 
@@ -1353,20 +1528,18 @@ mod tests {
         let mut dynamic: HashSet<Ipv4Addr> =
             (0..MAX_DYNAMIC_ROUTES as u8).map(|i| ipv4(10, 0, 0, i + 1)).collect();
         let (route_manager, route_state) = fake_route_manager();
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await
         .unwrap();
@@ -1394,20 +1567,18 @@ mod tests {
         let initial = HashSet::from([old]);
         let mut dynamic = HashSet::new();
         let (route_manager, route_state) = fake_route_manager();
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || true,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await
         .unwrap();
@@ -1435,20 +1606,18 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(IpAddr::V4(new));
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await
         .unwrap();
@@ -1478,20 +1647,18 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(IpAddr::V4(new));
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await;
 
@@ -1520,20 +1687,18 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(IpAddr::V4(new));
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await;
 
@@ -1547,16 +1712,14 @@ mod tests {
         }
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             resolved,
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await
         .unwrap();
@@ -1591,20 +1754,18 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(IpAddr::V4(new));
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let outcome = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || false,
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         )
         .await
         .unwrap();
@@ -1634,20 +1795,18 @@ mod tests {
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_control = cancel.clone();
-        let cancel_gate = RefreshCancelGate::default();
+        let session = fake_session(route_manager, 1);
 
         let apply = apply_refreshed_targets(
             &targets,
-            route_manager.as_ref(),
+            session.as_ref(),
             anchor(),
             &initial,
             &mut dynamic,
             443,
             vec![old, new],
             || cancel.load(Ordering::Acquire),
-            1,
-            cancel_gate.current(),
-            &cancel_gate,
+            baseline(&session),
         );
         let control = async move {
             let permit = started.acquire().await.expect("route wait never started");
@@ -1663,24 +1822,13 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_defers_until_own_tun_identity_is_registered() {
-        let mut config = CoreConfig::default();
-        config.main.dns_server_list.clear();
-        let mut server = ServerConfig::default();
-        server.dsn = "wss://vpn.example.com:443".to_string();
         let (route_manager, route_state) = fake_route_manager();
         route_state
             .identity_not_ready
             .store(true, Ordering::SeqCst);
         let initial_ip = ipv4(192, 0, 2, 10);
         let targets = targets(&[initial_ip]);
-        let controller = RefreshController::new(
-            Arc::new(config),
-            server,
-            443,
-            targets.clone(),
-            route_manager,
-            1,
-        );
+        let (controller, _session) = fake_controller(route_manager, 1, targets.clone());
 
         let request = controller.request().expect("refresh request");
         assert!(timeout(Duration::from_secs(4), request)
@@ -1710,18 +1858,11 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_controller_cancels_and_drains_worker() {
-        let mut config = CoreConfig::default();
-        config.main.dns_server_list.clear();
-        let mut server = ServerConfig::default();
-        server.dsn = "wss://vpn.example.com:443".to_string();
         let (route_manager, route_state) = fake_route_manager();
-        let controller = RefreshController::new(
-            Arc::new(config),
-            server,
-            443,
-            targets(&[ipv4(192, 0, 2, 10)]),
+        let (controller, _session) = fake_controller(
             route_manager,
             1,
+            targets(&[ipv4(192, 0, 2, 10)]),
         );
 
         let request = controller.request();
@@ -1738,5 +1879,251 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(&1));
+    }
+
+    #[tokio::test]
+    async fn refresh_controller_rejects_requests_after_network_invalidation() {
+        let (route_manager, route_state) = fake_route_manager();
+        let (controller, session) = fake_controller(
+            route_manager,
+            1,
+            targets(&[ipv4(192, 0, 2, 10)]),
+        );
+
+        session.invalidate_network();
+        assert!(controller.network_invalidated());
+        assert!(controller.fallback_required());
+        assert!(controller.request().is_none());
+
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+        assert!(route_state
+            .closed_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&1));
+    }
+
+    #[tokio::test]
+    async fn repeated_shutdown_stays_terminal_and_closes_session_once() {
+        let (route_manager, route_state) = fake_route_manager();
+        let (controller, _session) = fake_controller(
+            route_manager,
+            1,
+            targets(&[ipv4(192, 0, 2, 10)]),
+        );
+
+        let request = controller.request();
+        assert!(request.is_some());
+        controller.signal_shutdown();
+        controller.signal_shutdown();
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("first refresh drain timed out");
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("second refresh drain timed out");
+        assert!(controller.request().is_none());
+
+        let closed = route_state
+            .closed_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(closed.as_slice(), &[1]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_shutdown_callers_wait_for_cleanup() {
+        let (route_manager, route_state) = fake_route_manager();
+        let close_gate = TestGate::new();
+        let session = fake_session_with(
+            route_manager,
+            1,
+            FakeSessionExtras {
+                close_gate: Some(close_gate.clone()),
+                ..Default::default()
+            },
+        );
+        let controller = RefreshController::new(
+            443,
+            targets(&[ipv4(192, 0, 2, 10)]),
+            session,
+        );
+        let request = controller.request();
+        assert!(request.is_some());
+
+        let first_controller = controller.clone();
+        let first = tokio::spawn(async move {
+            first_controller.shutdown_and_wait().await;
+        });
+        timeout(Duration::from_secs(4), close_gate.wait_started())
+            .await
+            .expect("session close did not start");
+
+        let mut second = Box::pin(controller.shutdown_and_wait());
+        assert_pending(second.as_mut());
+        close_gate.release();
+
+        timeout(Duration::from_secs(4), first)
+            .await
+            .expect("first shutdown timed out")
+            .expect("first shutdown task");
+        timeout(Duration::from_secs(4), second)
+            .await
+            .expect("second shutdown timed out");
+
+        assert!(controller.request().is_none());
+        let closed = route_state
+            .closed_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(closed.as_slice(), &[1]);
+    }
+
+    #[tokio::test]
+    async fn network_invalidation_during_dns_keeps_old_targets() {
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let (route_manager, route_state) = fake_route_manager();
+        let resolve_gate = TestGate::new();
+        let session = fake_session_with(
+            route_manager,
+            1,
+            FakeSessionExtras {
+                resolved: Some(vec![new]),
+                resolve_gate: Some(resolve_gate.clone()),
+                ..Default::default()
+            },
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session.clone());
+        let request = controller.request().expect("refresh request");
+
+        timeout(Duration::from_secs(4), resolve_gate.wait_started())
+            .await
+            .expect("DNS did not start");
+        session.invalidate_network();
+        resolve_gate.release();
+
+        timeout(Duration::from_secs(4), request)
+            .await
+            .expect("refresh request timed out")
+            .expect("refresh request done");
+        assert!(controller.fallback_required());
+        assert_eq!(route_state.live_calls.load(Ordering::SeqCst), 1);
+        assert!(route_state
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+    }
+
+    #[tokio::test]
+    async fn network_invalidation_during_target_preparation_does_not_publish() {
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let (route_manager, route_state) = fake_route_manager();
+        let prepare_gate = TestGate::new();
+        let session = fake_session_with(
+            route_manager,
+            1,
+            FakeSessionExtras {
+                resolved: Some(vec![old, new]),
+                prepare_gate: Some(prepare_gate.clone()),
+                ..Default::default()
+            },
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session.clone());
+        let request = controller.request().expect("refresh request");
+
+        timeout(Duration::from_secs(4), prepare_gate.wait_started())
+            .await
+            .expect("target preparation did not start");
+        session.invalidate_network();
+        prepare_gate.release();
+
+        timeout(Duration::from_secs(4), request)
+            .await
+            .expect("refresh request timed out")
+            .expect("refresh request done");
+        assert!(controller.fallback_required());
+        assert_eq!(
+            route_state
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            [IpAddr::V4(new)].as_slice()
+        );
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_target_preparation_does_not_publish() {
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let (route_manager, _route_state) = fake_route_manager();
+        let prepare_gate = TestGate::new();
+        let session = fake_session_with(
+            route_manager,
+            1,
+            FakeSessionExtras {
+                resolved: Some(vec![old, new]),
+                prepare_gate: Some(prepare_gate.clone()),
+                ..Default::default()
+            },
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session);
+        let request = controller.request().expect("refresh request");
+
+        timeout(Duration::from_secs(4), prepare_gate.wait_started())
+            .await
+            .expect("target preparation did not start");
+        controller.signal_shutdown();
+        prepare_gate.release();
+
+        timeout(Duration::from_secs(4), request)
+            .await
+            .expect("refresh request timed out")
+            .expect("refresh request done");
+        assert!(controller.request().is_none());
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
     }
 }

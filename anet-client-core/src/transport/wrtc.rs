@@ -1861,7 +1861,7 @@ impl ClientTransport for WrtcTransport {
             effective_mode,
             shutdown_hook: Some(shutdown_hook),
             refresh_drain: None,
-            refresh_lease: None,
+            refresh_session: None,
         })
     }
 }

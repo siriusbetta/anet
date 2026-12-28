@@ -15,6 +15,7 @@ use crate::statistic::{
     StatsProvider, StreamStatsProvider,
 };
 use crate::traits::{RouteManager, TunFactory};
+use crate::transport::dns_refresh_platform::DnsRefreshSession;
 use crate::transport::factory::create_transport;
 use crate::transport::websocket::dns_refresh_enabled_for;
 use crate::transport::{ConnectionResult, ShutdownHook};
@@ -862,16 +863,20 @@ impl AnetClient {
         // TUN уже создан, поэтому фиксируем его точную identity до настройки
         // маршрутов. Live-refresh до этой регистрации отклоняется специальным
         // TunIdentityNotReady и не выбирает anchor/не публикует targets.
-        if let Some(lease) = result.refresh_lease {
-            if let Err(error) = self
-                .route_manager
-                .register_dynamic_bypass_tun_identity(lease, &iface_name)
-                .await
-            {
-                warn!(
-                    "[WS-DNS] failed to register own TUN identity for lease {}: {error:#}; experimental DNS refresh is disabled for this session",
-                    lease
-                );
+        if let Some(session) = result.refresh_session.as_ref() {
+            let lease_suffix = session
+                .lease_id()
+                .map(|lease| format!(" (lease {lease})"))
+                .unwrap_or_default();
+            match session.register_tun(&iface_name).await {
+                Ok(()) => info!(
+                    "[WS-DNS] TUN identity registered for refresh session{} (interface {})",
+                    lease_suffix, iface_name
+                ),
+                Err(error) => warn!(
+                    "[WS-DNS] failed to register own TUN identity for refresh session{}: {error:#}; experimental DNS refresh is disabled for this session",
+                    lease_suffix
+                ),
             }
         }
 

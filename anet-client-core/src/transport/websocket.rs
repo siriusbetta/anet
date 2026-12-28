@@ -1,10 +1,11 @@
 use super::dns_refresh::{supports_configured_dns, RefreshController};
+use super::dns_refresh_platform::{open_dns_refresh_session, DnsRefreshSession};
 use super::{ClientTransport, ConnectionResult};
 use crate::auth::{AuthChannel, AuthDenyError, AuthHandler};
 use crate::config::{
     CoreConfig, PerAppMode, ServerConfig, TransportMode, WebSocketConfig as ClientWsConfig,
 };
-use crate::traits::{DynamicBypassLease, RouteManager};
+use crate::traits::RouteManager;
 use anet_common::consts::{CLIENT_SEQUENCE_START, WS_MUX_ACK_MAGIC, WS_MUX_BIND_MAGIC};
 use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
@@ -1473,14 +1474,21 @@ async fn reconnect_astp_session(
     }
     // Ожидание остановки worker/системных операций вынесено из reauth_lock в
     // lifecycle cleanup транспорта: сетевой дедлайн не зависит от blocking syscall.
-    if refresh
+    let physical_anchor_invalid = refresh
         .map(|controller| controller.anchor_invalid())
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    let network_invalidated = refresh
+        .map(|controller| controller.network_invalidated())
+        .unwrap_or(false);
+    if physical_anchor_invalid || network_invalidated {
         if let Some((mut socket, _, _)) = result.take() {
             close_browser_session(&mut socket, &config.websocket).await;
         }
-        warn!("[WS-DNS] physical anchor invalid; forcing full reconnect");
+        if network_invalidated {
+            warn!("[WS-DNS] network generation invalidated; forcing full reconnect");
+        } else {
+            warn!("[WS-DNS] physical anchor invalid; forcing full reconnect");
+        }
         return None;
     }
     result
@@ -1540,13 +1548,23 @@ async fn reconnect_astp_session_loop(
 
         match attempt {
             Ok(Ok(mut candidate)) => {
-                if refresh
+                let physical_anchor_invalid = refresh
                     .map(|controller| controller.anchor_invalid())
-                    .unwrap_or(false)
-                {
+                    .unwrap_or(false);
+                let network_invalidated = refresh
+                    .map(|controller| controller.network_invalidated())
+                    .unwrap_or(false);
+                if physical_anchor_invalid {
                     close_browser_session(&mut candidate.0, ws_cfg).await;
                     warn!(
                         "[WS-DNS] physical anchor became invalid; refusing successful reconnect candidate"
+                    );
+                    return None;
+                }
+                if network_invalidated {
+                    close_browser_session(&mut candidate.0, ws_cfg).await;
+                    warn!(
+                        "[WS-DNS] network generation became invalid; refusing successful reconnect candidate"
                     );
                     return None;
                 }
@@ -1626,26 +1644,33 @@ impl ClientTransport for WebSocketTransport {
         let logical_session_id = auth_response.session_id.clone();
 
         let mut refresh_controller: Option<Arc<RefreshController>> = None;
-        let mut refresh_lease: Option<DynamicBypassLease> = None;
+        let mut refresh_session = None;
         if self.config.websocket.dns_refresh {
             let (host, port) = self.server.host_port()?;
             if let Some(reason) = self.dns_refresh_disabled_reason(&host) {
                 info!("[WS-DNS] disabled: {}", reason);
             } else {
-                match self.route_manager.open_dynamic_bypass_lease().await {
-                    Ok(Some(lease)) => {
-                        refresh_lease = Some(lease);
+                match open_dns_refresh_session(
+                    Arc::new(self.config.clone()),
+                    self.server.clone(),
+                    self.route_manager.clone(),
+                )
+                .await
+                {
+                    Ok(Some(session)) => {
                         refresh_controller = Some(RefreshController::new(
-                            Arc::new(self.config.clone()),
-                            self.server.clone(),
                             port,
                             targets.clone(),
-                            self.route_manager.clone(),
-                            lease,
+                            session.clone(),
                         ));
+                        let lease_suffix = session
+                            .lease_id()
+                            .map(|lease| format!(" (lease {lease})"))
+                            .unwrap_or_default();
+                        refresh_session = Some(session);
                         info!(
-                            "[WS-DNS] enabled for Windows full-tunnel IPv4 refresh (lease {})",
-                            lease
+                            "[WS-DNS] enabled for Windows full-tunnel IPv4 refresh{}",
+                            lease_suffix
                         );
                     }
                     Ok(None) => {
@@ -1779,7 +1804,45 @@ impl ClientTransport for WebSocketTransport {
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
             refresh_drain,
-            refresh_lease,
+            refresh_session,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn websocket_server() -> ServerConfig {
+        ServerConfig {
+            dsn: "wss://vpn.example.com:443".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dns_refresh_feature_off_keeps_gate_closed() {
+        let mut config = CoreConfig::default();
+        config.websocket.dns_refresh = false;
+
+        assert!(!dns_refresh_enabled_for(&config, &websocket_server()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn dns_refresh_feature_on_remains_disabled_off_windows() {
+        let mut config = CoreConfig::default();
+        config.websocket.dns_refresh = true;
+
+        assert!(!dns_refresh_enabled_for(&config, &websocket_server()));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dns_refresh_feature_on_passes_base_gate_on_windows() {
+        let mut config = CoreConfig::default();
+        config.websocket.dns_refresh = true;
+
+        assert!(dns_refresh_enabled_for(&config, &websocket_server()));
     }
 }

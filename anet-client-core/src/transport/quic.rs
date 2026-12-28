@@ -158,7 +158,7 @@ impl ClientTransport for QuicTransport {
             effective_mode: None,
             shutdown_hook: None,
             refresh_drain: None,
-            refresh_lease: None,
+            refresh_session: None,
         })
     }
 }

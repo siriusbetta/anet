@@ -1849,7 +1849,7 @@ impl ClientTransport for ImapTransport {
             effective_mode: Some("IMAP".to_string()),
             shutdown_hook: Some(shutdown_hook),
             refresh_drain: None,
-            refresh_lease: None,
+            refresh_session: None,
         })
     }
 }
