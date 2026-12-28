@@ -379,6 +379,13 @@ async fn run_refresh_worker(
                 None => break,
             },
         };
+        let pending_requests = request_rx.len();
+        if pending_requests > 0 {
+            info!(
+                "[WS-DNS] refresh requests pending={}; queue is unbounded",
+                pending_requests
+            );
+        }
 
         let RefreshRequest {
             done,
@@ -723,13 +730,20 @@ where
                     }
                     BypassRouteOutcome::AlreadyOwned => {
                         dynamic_ips.insert(ip);
-                        info!("[WS-DNS] bypass route already owned by ANET: {}/32", target);
+                        info!(
+                            "[WS-DNS] bypass route already owned by ANET: {}/32 (dynamic={}/{})",
+                            target,
+                            dynamic_ips.len(),
+                            MAX_DYNAMIC_ROUTES
+                        );
                     }
                     BypassRouteOutcome::AlreadyExternal => {
                         dynamic_ips.remove(&ip);
                         info!(
-                            "[WS-DNS] bypass route already exists externally: {}/32",
-                            target
+                            "[WS-DNS] bypass route already exists externally: {}/32 (dynamic={}/{})",
+                            target,
+                            dynamic_ips.len(),
+                            MAX_DYNAMIC_ROUTES
                         );
                     }
                 }
@@ -1387,6 +1401,92 @@ mod tests {
         (controller, session)
     }
 
+    struct StressRefreshSession {
+        gate: Arc<RefreshGate>,
+        resolved: Vec<Ipv4Addr>,
+        resolve_calls: AtomicUsize,
+        prepare_calls: AtomicUsize,
+        active_resolves: AtomicUsize,
+        max_active_resolves: AtomicUsize,
+        resolve_times: Mutex<Vec<Instant>>,
+        first_resolve_gate: Option<Arc<TestGate>>,
+        closed: AtomicBool,
+    }
+
+    impl StressRefreshSession {
+        fn new(
+            resolved: Vec<Ipv4Addr>,
+            first_resolve_gate: Option<Arc<TestGate>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                gate: Arc::new(RefreshGate::default()),
+                resolved,
+                resolve_calls: AtomicUsize::new(0),
+                prepare_calls: AtomicUsize::new(0),
+                active_resolves: AtomicUsize::new(0),
+                max_active_resolves: AtomicUsize::new(0),
+                resolve_times: Mutex::new(Vec::new()),
+                first_resolve_gate,
+                closed: AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DnsRefreshSession for StressRefreshSession {
+        fn gate(&self) -> Arc<RefreshGate> {
+            self.gate.clone()
+        }
+
+        async fn register_tun(&self, _interface_name: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn live_anchor(&self) -> Result<Option<LiveBypassAnchor>> {
+            Ok(Some(anchor()))
+        }
+
+        async fn resolve_ipv4(&self, _ifindex: u32) -> Result<Vec<Ipv4Addr>> {
+            let call = self.resolve_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let active = self.active_resolves.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active_resolves
+                .fetch_max(active, Ordering::SeqCst);
+            self.resolve_times
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Instant::now());
+            if call == 1 {
+                if let Some(gate) = &self.first_resolve_gate {
+                    gate.started.add_permits(1);
+                    let _permit = gate
+                        .release
+                        .acquire()
+                        .await
+                        .expect("stress resolve gate release");
+                }
+            }
+            self.active_resolves.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.resolved.clone())
+        }
+
+        async fn prepare_target(
+            &self,
+            _target: IpAddr,
+            _prefix: u8,
+        ) -> Result<BypassRouteRegistration> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(BypassRouteRegistration {
+                outcome: BypassRouteOutcome::Added,
+                publishable: true,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     #[test]
     fn configured_dns_uses_only_ipv4_servers() {
         let config = build_resolver_config(&[
@@ -1780,6 +1880,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_accumulates_unique_dynamic_targets_and_rechecks_known_ips() {
+        let old = ipv4(192, 0, 2, 10);
+        let first = ipv4(203, 0, 113, 1);
+        let second = ipv4(203, 0, 113, 2);
+        let targets = targets(&[old]);
+        let initial = HashSet::from([old]);
+        let mut dynamic = HashSet::new();
+        let (route_manager, route_state) = fake_route_manager();
+        let session = fake_session(route_manager, 1);
+
+        let outcome = apply_refreshed_targets(
+            &targets,
+            session.as_ref(),
+            anchor(),
+            &initial,
+            &mut dynamic,
+            443,
+            vec![old, first],
+            || false,
+            baseline(&session),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RefreshApplyOutcome::Published(_)));
+        assert_eq!(dynamic, HashSet::from([first]));
+        assert_eq!(targets.current_target_epoch(), 1);
+
+        let outcome = apply_refreshed_targets(
+            &targets,
+            session.as_ref(),
+            anchor(),
+            &initial,
+            &mut dynamic,
+            443,
+            vec![old, first, second],
+            || false,
+            baseline(&session),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RefreshApplyOutcome::Published(_)));
+        assert_eq!(dynamic, HashSet::from([first, second]));
+        assert_eq!(targets.current_target_epoch(), 2);
+
+        let outcome = apply_refreshed_targets(
+            &targets,
+            session.as_ref(),
+            anchor(),
+            &initial,
+            &mut dynamic,
+            443,
+            vec![old, first, second],
+            || false,
+            baseline(&session),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RefreshApplyOutcome::Unchanged);
+        assert_eq!(targets.current_target_epoch(), 2);
+        assert_eq!(dynamic, HashSet::from([first, second]));
+
+        let calls = route_state
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(
+            calls,
+            vec![
+                IpAddr::V4(first),
+                IpAddr::V4(first),
+                IpAddr::V4(second),
+                IpAddr::V4(first),
+                IpAddr::V4(second),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn apply_cancel_during_route_wait_does_not_publish() {
         let old = ipv4(192, 0, 2, 10);
         let new = ipv4(203, 0, 113, 1);
@@ -2116,6 +2295,228 @@ mod tests {
             .expect("refresh request timed out")
             .expect("refresh request done");
         assert!(controller.request().is_none());
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_initial_delay_stops_before_dns() {
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let session = StressRefreshSession::new(vec![old, new], None);
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session.clone());
+        let _request = controller.request().expect("refresh request");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        controller.signal_shutdown();
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+
+        assert_eq!(session.resolve_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(session.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_dns_stops_without_publication() {
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let resolve_gate = TestGate::new();
+        let session = StressRefreshSession::new(
+            vec![old, new],
+            Some(resolve_gate.clone()),
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session.clone());
+        let request = controller.request().expect("refresh request");
+
+        timeout(Duration::from_secs(4), resolve_gate.wait_started())
+            .await
+            .expect("DNS did not start");
+        controller.signal_shutdown();
+        resolve_gate.release();
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+        timeout(Duration::from_secs(4), request)
+            .await
+            .expect("request did not finish after shutdown")
+            .expect("request completion signal dropped");
+
+        assert_eq!(session.resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn queue_stress_serializes_dns_and_respects_min_interval() {
+        const REQUESTS: usize = 8;
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let resolve_gate = TestGate::new();
+        let session = StressRefreshSession::new(
+            vec![old, new],
+            Some(resolve_gate.clone()),
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session.clone());
+        let requests: Vec<_> = (0..REQUESTS)
+            .map(|_| controller.request().expect("refresh request accepted"))
+            .collect();
+
+        timeout(Duration::from_secs(4), resolve_gate.wait_started())
+            .await
+            .expect("first DNS did not start");
+        assert_eq!(session.resolve_calls.load(Ordering::SeqCst), 1);
+        resolve_gate.release();
+
+        timeout(Duration::from_secs(30), async {
+            for request in requests {
+                request.await.expect("request completion signal");
+            }
+        })
+        .await
+        .expect("queued refresh requests did not drain");
+
+        let lookups = session.resolve_calls.load(Ordering::SeqCst);
+        assert!(
+            lookups >= 2,
+            "a later queued request should pass MIN_INTERVAL"
+        );
+        assert_eq!(session.prepare_calls.load(Ordering::SeqCst), lookups);
+        assert_eq!(
+            session.max_active_resolves.load(Ordering::SeqCst),
+            1,
+            "DNS lookups must not run in parallel"
+        );
+        let resolve_times = session
+            .resolve_times
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(resolve_times.len(), lookups);
+        for pair in resolve_times.windows(2) {
+            assert!(
+                pair[1].duration_since(pair[0]) >= MIN_INTERVAL,
+                "DNS lookups violated MIN_INTERVAL"
+            );
+        }
+        assert_eq!(targets.current_target_epoch(), 1);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old), addr(new)][..]);
+
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn queued_requests_are_accepted_and_shutdown_drains() {
+        const REQUESTS: usize = 64;
+        let old = ipv4(192, 0, 2, 10);
+        let new = ipv4(203, 0, 113, 1);
+        let resolve_gate = TestGate::new();
+        let session = StressRefreshSession::new(
+            vec![old, new],
+            Some(resolve_gate.clone()),
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session.clone());
+        let first = controller.request().expect("first refresh request");
+        timeout(Duration::from_secs(4), resolve_gate.wait_started())
+            .await
+            .expect("first DNS did not start");
+
+        let mut requests = vec![first];
+        for _ in 1..REQUESTS {
+            requests.push(
+                controller
+                    .request()
+                    .expect("unbounded refresh queue accepted request"),
+            );
+        }
+
+        // Shutdown drops requests still queued in the worker's mpsc receiver;
+        // their per-request completion senders are dropped as well.
+        controller.signal_shutdown();
+        resolve_gate.release();
+        timeout(
+            Duration::from_secs(4),
+            controller.shutdown_and_wait(),
+        )
+        .await
+        .expect("refresh drain timed out");
+
+        let mut completed = 0usize;
+        let mut dropped = 0usize;
+        for request in requests {
+            match request.await {
+                Ok(()) => completed += 1,
+                Err(_) => dropped += 1,
+            }
+        }
+        assert_eq!(completed, 1);
+        assert_eq!(dropped, REQUESTS - 1);
+        assert_eq!(session.resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn refresh_route_limit_marks_fallback_without_publication() {
+        let old = ipv4(192, 0, 2, 10);
+        let mut resolved = vec![old];
+        for last in 1..=17 {
+            resolved.push(ipv4(203, 0, 113, last));
+        }
+        let (route_manager, route_state) = fake_route_manager();
+        let session = fake_session_with(
+            route_manager,
+            1,
+            FakeSessionExtras {
+                resolved: Some(resolved),
+                ..Default::default()
+            },
+        );
+        let targets = targets(&[old]);
+        let controller = RefreshController::new(443, targets.clone(), session);
+        let request = controller.request().expect("refresh request");
+
+        timeout(Duration::from_secs(4), request)
+            .await
+            .expect("refresh request timed out")
+            .expect("refresh request done");
+
+        assert!(controller.fallback_required());
+        assert!(route_state
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
         assert_eq!(targets.current_target_epoch(), 0);
         assert_eq!(targets.current_addrs().as_slice(), &[addr(old)][..]);
 

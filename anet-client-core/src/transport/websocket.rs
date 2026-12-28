@@ -1456,8 +1456,7 @@ async fn reconnect_astp_session(
     global_stop_rx: &mut watch::Receiver<bool>,
     refresh: Option<&Arc<RefreshController>>,
 ) -> Option<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32])> {
-    let _refresh_receiver = refresh.and_then(|controller| controller.request());
-    let mut result = reconnect_astp_session_loop(
+    let reconnect = reconnect_astp_session_loop(
         config,
         server,
         targets,
@@ -1467,19 +1466,42 @@ async fn reconnect_astp_session(
         logical_session_id,
         global_stop_rx,
         refresh,
-    )
-    .await;
-    if let Some(controller) = refresh {
-        controller.cancel();
-    }
-    // Ожидание остановки worker/системных операций вынесено из reauth_lock в
-    // lifecycle cleanup транспорта: сетевой дедлайн не зависит от blocking syscall.
+    );
+    reconnect_astp_session_with_loop(config, refresh, reconnect).await
+}
+
+/// Запрашивает refresh, ожидает reconnect-loop и применяет политику отмены.
+/// Loop вынесен параметром, чтобы тесты могли проверить этот же путь решения
+/// без реального WSS/ASTP сервера.
+async fn reconnect_astp_session_with_loop(
+    config: &CoreConfig,
+    refresh: Option<&Arc<RefreshController>>,
+    reconnect: impl std::future::Future<
+        Output = Option<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32])>,
+    > + Send,
+) -> Option<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32])> {
+    let _refresh_receiver = refresh.and_then(|controller| controller.request());
+    let mut result = reconnect.await;
+    // Успешная Phase IV-аутентификация не подтверждает data plane и не должна
+    // отменять уже запрошенный refresh. Отмена сохраняется для неуспешного
+    // reconnect и terminal/invalidation-путей.
     let physical_anchor_invalid = refresh
         .map(|controller| controller.anchor_invalid())
         .unwrap_or(false);
     let network_invalidated = refresh
         .map(|controller| controller.network_invalidated())
         .unwrap_or(false);
+    if let Some(controller) = refresh {
+        if result.is_none() || physical_anchor_invalid || network_invalidated {
+            controller.cancel();
+        } else {
+            info!(
+                "[WS-DNS] refresh retained after accepted reconnect; background completion continues"
+            );
+        }
+    }
+    // Ожидание остановки worker/системных операций вынесено из reauth_lock в
+    // lifecycle cleanup транспорта: сетевой дедлайн не зависит от blocking syscall.
     if physical_anchor_invalid || network_invalidated {
         if let Some((mut socket, _, _)) = result.take() {
             close_browser_session(&mut socket, &config.websocket).await;
@@ -1812,6 +1834,15 @@ impl ClientTransport for WebSocketTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::{
+        BypassRouteOutcome, BypassRouteRegistration, LiveBypassAnchor,
+    };
+    use crate::transport::dns_refresh_platform::{DnsRefreshSession, RefreshGate};
+    use anet_common::protocol::AuthResponse;
+    use futures::StreamExt;
+    use std::net::Ipv4Addr;
+    use tokio::sync::Semaphore;
+    use tokio_tungstenite::tungstenite::protocol::Role;
 
     fn websocket_server() -> ServerConfig {
         ServerConfig {
@@ -1844,5 +1875,581 @@ mod tests {
         config.websocket.dns_refresh = true;
 
         assert!(dns_refresh_enabled_for(&config, &websocket_server()));
+    }
+
+    fn wrapper_config() -> CoreConfig {
+        let mut config = CoreConfig::default();
+        config.websocket.close_timeout_ms = 100;
+        config
+    }
+
+    fn wrapper_targets(ips: &[Ipv4Addr]) -> Arc<PinnedTargets> {
+        Arc::new(PinnedTargets::new_for_test(
+            "vpn.example.com:443",
+            ips.iter()
+                .copied()
+                .map(|ip| SocketAddr::new(IpAddr::V4(ip), 443))
+                .collect(),
+        ))
+    }
+
+    async fn wrapper_socket_pair() -> (ClientSocket, ClientSocket) {
+        let (client, server) = tokio::io::duplex(8 * 1024);
+        let client: Box<dyn VpnStream> = Box::new(client);
+        let server: Box<dyn VpnStream> = Box::new(server);
+        (
+            WebSocketStream::from_raw_socket(
+                client,
+                Role::Client,
+                None,
+            )
+            .await,
+            WebSocketStream::from_raw_socket(
+                server,
+                Role::Server,
+                None,
+            )
+            .await,
+        )
+    }
+
+    fn test_auth_response() -> AuthResponse {
+        AuthResponse {
+            ip: "10.0.0.4".to_string(),
+            netmask: "255.255.255.0".to_string(),
+            gateway: "10.0.0.1".to_string(),
+            mtu: 1400,
+            session_id: "test-session".to_string(),
+            nonce_prefix: vec![7; 4],
+            quic_cert: Vec::new(),
+            billing_type: 0,
+            group_name: None,
+            traffic_limit: None,
+            traffic_consumed: None,
+            active_sessions: 1,
+            allowed_sessions: 1,
+            speed_limit_kbps: None,
+            expires_at: None,
+        }
+    }
+
+    fn wrapper_anchor() -> LiveBypassAnchor {
+        LiveBypassAnchor {
+            gateway: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            ifindex: 7,
+            luid: Some(7),
+        }
+    }
+
+    struct WrapperRefreshSession {
+        gate: Arc<RefreshGate>,
+        resolved: Vec<Ipv4Addr>,
+        resolve_gate: Option<Arc<WrapperResolveGate>>,
+        resolve_calls: AtomicUsize,
+        route_calls: AtomicUsize,
+        closed: AtomicBool,
+        anchor_available: AtomicBool,
+    }
+
+    struct WrapperResolveGate {
+        started: Semaphore,
+        release: Semaphore,
+    }
+
+    impl WrapperResolveGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: Semaphore::new(0),
+                release: Semaphore::new(0),
+            })
+        }
+
+        async fn wait_started(&self) {
+            let permit = self
+                .started
+                .acquire()
+                .await
+                .expect("resolve gate started signal");
+            permit.forget();
+        }
+
+        fn release(&self) {
+            self.release.add_permits(1);
+        }
+    }
+
+    impl WrapperRefreshSession {
+        fn new(resolved: Vec<Ipv4Addr>, anchor_available: bool) -> Arc<Self> {
+            Self::new_with_resolve_gate(resolved, anchor_available, None)
+        }
+
+        fn new_with_resolve_gate(
+            resolved: Vec<Ipv4Addr>,
+            anchor_available: bool,
+            resolve_gate: Option<Arc<WrapperResolveGate>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                gate: Arc::new(RefreshGate::default()),
+                resolved,
+                resolve_gate,
+                resolve_calls: AtomicUsize::new(0),
+                route_calls: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+                anchor_available: AtomicBool::new(anchor_available),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DnsRefreshSession for WrapperRefreshSession {
+        fn gate(&self) -> Arc<RefreshGate> {
+            self.gate.clone()
+        }
+
+        async fn register_tun(&self, _interface_name: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn live_anchor(&self) -> Result<Option<LiveBypassAnchor>> {
+            if self.anchor_available.load(Ordering::SeqCst) {
+                Ok(Some(wrapper_anchor()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn resolve_ipv4(&self, _ifindex: u32) -> Result<Vec<Ipv4Addr>> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.resolve_gate {
+                gate.started.add_permits(1);
+                let _permit = gate
+                    .release
+                    .acquire()
+                    .await
+                    .expect("resolve gate release");
+            }
+            Ok(self.resolved.clone())
+        }
+
+        async fn prepare_target(
+            &self,
+            _target: IpAddr,
+            _prefix: u8,
+        ) -> Result<BypassRouteRegistration> {
+            self.route_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(BypassRouteRegistration {
+                outcome: BypassRouteOutcome::Added,
+                publishable: true,
+            })
+        }
+
+        async fn close(&self) -> Result<()> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn wrapper_controller(
+        targets: &Arc<PinnedTargets>,
+        session: &Arc<WrapperRefreshSession>,
+    ) -> Arc<RefreshController> {
+        let session: Arc<dyn DnsRefreshSession> = session.clone();
+        RefreshController::new(443, targets.clone(), session)
+    }
+
+    async fn expect_close(mut peer: ClientSocket) {
+        let saw_close = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match peer.next().await {
+                    Some(Ok(Message::Close(_))) => return true,
+                    Some(Ok(_)) => continue,
+                    _ => return false,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for socket close");
+        assert!(saw_close, "rejected reconnect candidate was not closed");
+    }
+
+    async fn wait_until<F>(mut condition: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "condition was not reached before timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_reconnect_retains_refresh_without_blocking() {
+        let old = Ipv4Addr::new(192, 0, 2, 10);
+        let new = Ipv4Addr::new(203, 0, 113, 1);
+        let targets = wrapper_targets(&[old]);
+        let resolve_gate = WrapperResolveGate::new();
+        let session = WrapperRefreshSession::new_with_resolve_gate(
+            vec![old, new],
+            true,
+            Some(resolve_gate.clone()),
+        );
+        let controller = wrapper_controller(&targets, &session);
+        let config = wrapper_config();
+        let (socket, mut peer) = wrapper_socket_pair().await;
+        let candidate = (socket, test_auth_response(), [7u8; 32]);
+        let baseline = session
+            .gate
+            .begin_request()
+            .expect("active refresh gate")
+            .0;
+
+        // The accepted loop result is ready immediately. The resolver gate keeps
+        // the worker blocked until the wrapper has returned; a wrapper that
+        // awaited the background request would therefore time out here.
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            reconnect_astp_session_with_loop(
+                &config,
+                Some(&controller),
+                std::future::ready(Some(candidate)),
+            ),
+        )
+        .await
+        .expect("reconnect wrapper awaited the background refresh");
+        assert!(result.is_some());
+        assert!(session
+            .gate
+            .publish_if_current(baseline, || ())
+            .is_some());
+        assert_eq!(targets.current_target_epoch(), 0);
+
+        tokio::time::timeout(Duration::from_secs(5), resolve_gate.wait_started())
+            .await
+            .expect("worker did not reach DNS");
+        resolve_gate.release();
+        wait_until(|| targets.current_target_epoch() == 1).await;
+        assert_eq!(session.resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.route_calls.load(Ordering::SeqCst), 1);
+        let addrs = targets.current_addrs();
+        assert!(addrs.iter().any(|addr| addr.ip() == IpAddr::V4(new)));
+        assert!(addrs.iter().any(|addr| addr.ip() == IpAddr::V4(old)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), peer.next())
+                .await
+                .is_err(),
+            "accepted reconnect socket was closed after target publication"
+        );
+
+        tokio::time::timeout(Duration::from_secs(4), controller.shutdown_and_wait())
+            .await
+            .expect("refresh drain timed out");
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_reconnect_keeps_refresh_cancelled() {
+        let old = Ipv4Addr::new(192, 0, 2, 10);
+        let new = Ipv4Addr::new(203, 0, 113, 1);
+        let targets = wrapper_targets(&[old]);
+        let session = WrapperRefreshSession::new(vec![old, new], true);
+        let controller = wrapper_controller(&targets, &session);
+        let config = wrapper_config();
+        let baseline = session
+            .gate
+            .begin_request()
+            .expect("active refresh gate")
+            .0;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            reconnect_astp_session_with_loop(
+                &config,
+                Some(&controller),
+                std::future::ready(None),
+            ),
+        )
+        .await
+        .expect("failed reconnect wrapper waited for refresh");
+        assert!(result.is_none());
+        assert!(session
+            .gate
+            .publish_if_current(baseline, || ())
+            .is_none());
+        assert_eq!(targets.current_target_epoch(), 0);
+
+        tokio::time::timeout(Duration::from_secs(4), controller.shutdown_and_wait())
+            .await
+            .expect("refresh drain timed out");
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn production_wrapper_cancels_refresh_after_real_reconnect_failure() {
+        let old = Ipv4Addr::new(192, 0, 2, 10);
+        let new = Ipv4Addr::new(203, 0, 113, 1);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind blackhole listener");
+        let local_addr = listener.local_addr().expect("listener address");
+        let targets = Arc::new(PinnedTargets::new_for_test(
+            "vpn.example.com:443",
+            vec![local_addr],
+        ));
+        let resolve_gate = WrapperResolveGate::new();
+        let session = WrapperRefreshSession::new_with_resolve_gate(
+            vec![old, new],
+            true,
+            Some(resolve_gate.clone()),
+        );
+        let controller = wrapper_controller(&targets, &session);
+        let baseline = session
+            .gate
+            .begin_request()
+            .expect("active refresh gate")
+            .0;
+        let mut config = wrapper_config();
+        config.websocket.reconnect_timeout_secs = Some(1);
+        config.websocket.reconnect_retry_min_ms = 10;
+        config.websocket.reconnect_retry_max_ms = 10;
+        config.websocket.handshake_timeout_secs = 1;
+        let server = ServerConfig {
+            dsn: format!("ws://127.0.0.1:{}/socket", local_addr.port()),
+            ..Default::default()
+        };
+        let profile =
+            BrowserProfile::with_tls_config(server.effective_tls_config(&config.stealth));
+        let (_stop_tx, mut global_stop_rx) = watch::channel(false);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(6),
+            reconnect_astp_session(
+                &config,
+                &server,
+                &targets,
+                &profile,
+                "10.0.0.4",
+                "10.0.0.1",
+                "test-session",
+                &mut global_stop_rx,
+                Some(&controller),
+            ),
+        )
+        .await
+        .expect("production reconnect loop timed out");
+        assert!(result.is_none());
+        assert!(session
+            .gate
+            .publish_if_current(baseline, || ())
+            .is_none());
+        resolve_gate.release();
+
+        tokio::time::timeout(Duration::from_secs(4), controller.shutdown_and_wait())
+            .await
+            .expect("refresh drain timed out");
+        assert_eq!(targets.current_target_epoch(), 0);
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn second_accepted_reconnect_does_not_cancel_pending_refresh() {
+        let old = Ipv4Addr::new(192, 0, 2, 10);
+        let new = Ipv4Addr::new(203, 0, 113, 1);
+        let targets = wrapper_targets(&[old]);
+        let session = WrapperRefreshSession::new(vec![old, new], true);
+        let controller = wrapper_controller(&targets, &session);
+        let config = wrapper_config();
+        let (first_socket, _first_peer) = wrapper_socket_pair().await;
+        let (second_socket, _second_peer) = wrapper_socket_pair().await;
+        let mut results = Vec::new();
+        let baseline = session
+            .gate
+            .begin_request()
+            .expect("active refresh gate")
+            .0;
+
+        for socket in [first_socket, second_socket] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                reconnect_astp_session_with_loop(
+                    &config,
+                    Some(&controller),
+                    std::future::ready(Some((
+                        socket,
+                        test_auth_response(),
+                        [6u8; 32],
+                    ))),
+                ),
+            )
+            .await
+            .expect("accepted reconnect waited for another refresh");
+            assert!(result.is_some());
+            results.push(result);
+        }
+        assert_eq!(results.len(), 2);
+
+        // Two successful wrapper calls sharing one controller. This checks
+        // cancellation of an already queued refresh, not a multi-slot topology.
+        assert!(session
+            .gate
+            .publish_if_current(baseline, || ())
+            .is_some());
+        wait_until(|| targets.current_target_epoch() == 1).await;
+        assert!(session.resolve_calls.load(Ordering::SeqCst) >= 1);
+        assert!(
+            targets
+                .current_addrs()
+                .iter()
+                .any(|addr| addr.ip() == IpAddr::V4(new))
+        );
+
+        tokio::time::timeout(Duration::from_secs(4), controller.shutdown_and_wait())
+            .await
+            .expect("refresh drain timed out");
+        assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn anchor_invalidation_closes_candidate_and_keeps_fallback() {
+        let old = Ipv4Addr::new(192, 0, 2, 10);
+        let new = Ipv4Addr::new(203, 0, 113, 1);
+        let targets = wrapper_targets(&[old]);
+        let session = WrapperRefreshSession::new(vec![old, new], false);
+        let controller = wrapper_controller(&targets, &session);
+        let config = wrapper_config();
+        let (socket, peer) = wrapper_socket_pair().await;
+        let baseline = session
+            .gate
+            .begin_request()
+            .expect("active refresh gate")
+            .0;
+        let controller_for_loop = controller.clone();
+        let controller_for_wrapper = controller.clone();
+
+        let result = tokio::time::timeout(Duration::from_secs(8), async move {
+            reconnect_astp_session_with_loop(
+                &config,
+                Some(&controller_for_wrapper),
+                async move {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !controller_for_loop.anchor_invalid() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "anchor invalidation was not observed by reconnect"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Some((socket, test_auth_response(), [8u8; 32]))
+                },
+            )
+            .await
+        })
+        .await
+        .expect("anchor invalidation path timed out");
+        assert!(result.is_none());
+        expect_close(peer).await;
+        assert!(session
+            .gate
+            .publish_if_current(baseline, || ())
+            .is_none());
+        assert!(controller.anchor_invalid());
+        assert!(controller.fallback_required());
+        assert_eq!(session.resolve_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(targets.current_target_epoch(), 0);
+
+        tokio::time::timeout(Duration::from_secs(4), controller.shutdown_and_wait())
+            .await
+            .expect("refresh drain timed out");
+    }
+
+    #[tokio::test]
+    async fn network_invalidation_closes_candidate_and_publishes_nothing() {
+        let old = Ipv4Addr::new(192, 0, 2, 10);
+        let new = Ipv4Addr::new(203, 0, 113, 1);
+        let targets = wrapper_targets(&[old]);
+        let session = WrapperRefreshSession::new(vec![old, new], true);
+        let controller = wrapper_controller(&targets, &session);
+        let config = wrapper_config();
+        let (socket, peer) = wrapper_socket_pair().await;
+        let session_for_loop = session.clone();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            reconnect_astp_session_with_loop(
+                &config,
+                Some(&controller),
+                async move {
+                    session_for_loop.invalidate_network();
+                    Some((socket, test_auth_response(), [9u8; 32]))
+                },
+            ),
+        )
+        .await
+        .expect("network invalidation path timed out");
+        assert!(result.is_none());
+        expect_close(peer).await;
+        assert!(controller.network_invalidated());
+
+        tokio::time::timeout(Duration::from_secs(4), controller.shutdown_and_wait())
+            .await
+            .expect("refresh drain timed out");
+        assert_eq!(targets.current_target_epoch(), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_disabled_keeps_accepted_reconnect_unchanged() {
+        let config = wrapper_config();
+        let (socket, _peer) = wrapper_socket_pair().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            reconnect_astp_session_with_loop(
+                &config,
+                None,
+                std::future::ready(Some((
+                    socket,
+                    test_auth_response(),
+                    [1u8; 32],
+                ))),
+            ),
+        )
+        .await
+        .expect("feature-off wrapper timed out");
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn published_snapshot_is_used_by_next_tcp_connect() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind local listener");
+        let local_addr = listener.local_addr().expect("listener address");
+        let initial = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            local_addr.port(),
+        );
+        let targets = PinnedTargets::new_for_test(
+            "vpn.example.com:443",
+            vec![initial],
+        );
+        let epoch = targets
+            .publish_addrs(vec![local_addr])
+            .expect("target snapshot must change");
+        assert_eq!(epoch, 1);
+
+        let (_stream, peer_ip) = tokio::time::timeout(
+            Duration::from_secs(5),
+            targets.connect_tcp(Duration::from_secs(3), true),
+        )
+        .await
+        .expect("connect_tcp timed out")
+        .expect("connect_tcp failed");
+        assert_eq!(peer_ip, local_addr.ip());
+        let _accepted = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("listener accept timed out")
+            .expect("listener accept failed");
     }
 }
